@@ -1,0 +1,984 @@
+-- Devil Hunter - Wilds: B4 music player. Plays DMC5's battle themes (extracted by tools\music\extract_dmc5_music.py into
+-- data\DevilHunterWilds\music\<id>\manifest.json + audio files) the way DMC5 does: segments chained exit cue -> entry
+-- cue, two switch layers (the music and the "riser"), rank-driven switching at Wwise's sync points, RTPC volumes from the
+-- manifest's curves. All audio goes through DevilHunterWildsAudio.dll 1.2.0 (the dhw_audio table): sample-accurate
+-- scheduling on the audio clock (play_at / stop_at), streamed files (load_stream), one music volume group.
+-- The scheduler is a port of tools\music\preview_mix.py (Cursor, Layer.switch_to); times here are seconds of the engine clock.
+--
+-- API (P = M.new(cfg)):  M.configure(P, settings.v)   M.set_battle(P, "off"|"pre"|"combat"|"outro"|"silence")
+--   M.update(P, game_t, rank 0..7, gauge 0..1) every frame while M.busy(P) or the feature is wanted
+--   M.test_start / test_stop / stop_all / shutdown / end_battle,  M.scan_step / M.scan_all / P.lib.list, M.status(P)
+-- File names come from the manifest ("audio/<segment>_<n>.flac" or .ogg): nothing here depends on the extension.
+
+local M = {}
+
+M.DATA = "DevilHunterWilds/music/"                       -- json.load_file (relative to reframework\data)
+M.FILES = "reframework/data/DevilHunterWilds/music/"     -- paths handed to the audio plugin (relative to the game folder)
+M.GROUP = "music"
+M.VOICES = 3                      -- overlapping instances of one stream (a segment's tail over its own next start)
+M.LOAD_AHEAD = 5.0                -- load a segment's streams this long before its start
+M.PLAN_AHEAD = 2.5                -- schedule it (play_at) this long before its start
+M.FILL_AHEAD = 10.0               -- keep the playlist chained this far ahead
+M.LEAD = 0.05                     -- an "immediate" sync point is this far in the future
+M.MIN_AHEAD = 0.03                -- never schedule closer than this (the rest is skipped into the file)
+M.RTPC_PERIOD = 0.05              -- RTPC volume refresh (s), or at once when p moves by more than RTPC_DELTA
+M.RTPC_DELTA = 0.01
+M.LOADS_PER_FRAME = 4
+M.TEST_COMBAT_AFTER = 4.0         -- the Music test goes from pre-combat to full combat after this many seconds
+M.MIN_STOP_FADE = 0.02            -- every audible stop fades at least this long (no clicks)
+M.END_MARGIN = 0.25               -- a segment is released this long after it ended
+-- How a theme's riser comes back after a drop below S (read live in DMC5): "marker" = only with the first low segment after
+-- the high -> low transition (Devil Trigger, Crimson Cloud, Silver Bullet); "curve_only" = its flag never goes off, the bank's
+-- rules and the riser playlist's curve decide (Subhuman: back as soon as the rank is below S). Unknown dynamic themes: "marker".
+M.RISER_REARM = { nero = "marker", v = "marker", vm = "marker", dante = "curve_only" }
+-- Per-theme mode. "boss" (Silver Bullet, played in Mission 20 in DMC5): the rank still switches low / high, but the RTPC
+-- value stays 0 for the whole fight (no build / swell layers) and the riser is never set up. Others: "rank" (default).
+M.THEME_MODE = { vm = "boss" }
+M.FOUR = { "nero", "dante", "v", "vergil" }
+M.KNOWN = { "nero", "dante", "v", "vergil", "vm",
+    "dmc1_public_enemy", "dmc1_ultra_violet", "dmc1_lock_and_load", "dmc2_fire_away", "dmc2_wings_of_the_guardian",
+    "dmc2_shoot_the_works", "dmc3_battle_1", "dmc3_vergil_battle_2", "dmc3_devils_never_cry", "dmc4_the_time_has_come",
+    "dmc4_lock_and_load_blackened", "dmc4_sworn_through_swords", "dmc3se_vergil_battle_1", "dmc3_beowulf_battle",
+    "dmc4se_lets_just_see" }
+-- Tracks a DMC5 install can hold (4 character themes + Silver Bullet + 15 jukebox tracks). DMC5's track list also names
+-- jukebox 17, "DEVILS NEVER CRY" HR/HM Ver., but no DMC5 bank holds it, so it is never counted as missing.
+M.KNOWN_COUNT = #M.KNOWN
+local REQUIRED = { "time", "load_stream", "unload", "play_at", "stop_at", "set_voice_volume", "set_group_volume" }
+
+local floor, ceil, min, max, abs = math.floor, math.ceil, math.min, math.max, math.abs
+
+-- JSON ids may arrive as integers or floats: one canonical string key for each
+local function ik(x)
+    if x == nil then return nil end
+    if math.type(x) == "float" then
+        local i = math.tointeger(x)
+        if i then return tostring(i) end
+    end
+    return tostring(x)
+end
+M.ik = ik
+
+local function truthy(v) return v == true or (type(v) == "number" and v ~= 0) end
+
+-- ------------------------------------------------------------------ library
+
+local function game_tag(m)
+    local ch = type(m.character) == "string" and m.character or ""
+    local prefix = ch:match("^(.-) / ")
+    if not prefix then return "DMC5" end
+    if prefix == "Devil May Cry" then return "DMC1" end
+    local d, rest = prefix:match("^Devil May Cry (%d)(.*)$")
+    if d then return "DMC" .. d .. rest end
+    return prefix
+end
+
+local function track_type(m)
+    if m.type == "dynamic" or m.type == "straight" then return m.type end
+    return m.riser and "dynamic" or "straight"
+end
+
+local function is_four(id)
+    for i = 1, #M.FOUR do if M.FOUR[i] == id then return true end end
+    return false
+end
+
+local function entry_of(id, m)
+    local title = type(m.title) == "string" and m.title or id
+    local typ = track_type(m)
+    local game = game_tag(m)
+    local label
+    if is_four(id) then label = (type(m.character) == "string" and m.character or id) .. " - " .. title
+    else label = title .. " (" .. game .. ")" end
+    return { id = id, title = title, type = typ, game = game, jukebox = m.jukebox, label = label }
+end
+
+local function known_index(id)
+    for i = 1, #M.KNOWN do if M.KNOWN[i] == id then return i end end
+    return 1000
+end
+
+local function sort_library(list)
+    table.sort(list, function(a, b)
+        local ka, kb = known_index(a.id), known_index(b.id)
+        if ka ~= kb then return ka < kb end
+        return a.label < b.label
+    end)
+end
+
+-- One manifest per call (the dynamic ones are 70-260 KB of JSON): returns true when the scan is complete.
+function M.scan_step(P)
+    local sc = P.scan
+    if sc.done then return true end
+    if not sc.queue then
+        sc.queue, sc.i = {}, 0
+        local seen = {}
+        local globbed = false
+        if P.glob then
+            local ok, res = pcall(P.glob, "DevilHunterWilds[/\\\\]music[/\\\\].*manifest\\.json")
+            if ok and type(res) == "table" then
+                for i = 1, #res do
+                    local id = tostring(res[i]):match("([^/\\]+)[/\\]manifest%.json$")
+                    if id and not seen[id] then seen[id] = true; sc.queue[#sc.queue + 1] = id; globbed = true end
+                end
+            end
+        end
+        if not globbed then
+            for i = 1, #M.KNOWN do sc.queue[#sc.queue + 1] = M.KNOWN[i] end
+        end
+    end
+    sc.i = sc.i + 1
+    local id = sc.queue[sc.i]
+    if not id then
+        sort_library(P.lib.list)
+        sc.done = true
+        return true
+    end
+    local ok, m = pcall(P.load_json, M.DATA .. id .. "/manifest.json")
+    if ok and type(m) == "table" and type(m.nodes) == "table" and type(m.states) == "table" then
+        local e = entry_of(id, m)
+        P.lib.list[#P.lib.list + 1] = e
+        P.lib.by_id[id] = e
+    end
+    return false
+end
+
+function M.scan_all(P)
+    local guard = 0
+    while not M.scan_step(P) and guard < 1000 do guard = guard + 1 end
+end
+
+-- ------------------------------------------------------------------ construction
+
+-- cfg: api (default: the global dhw_audio), load_json, glob, rng (float 0..1), log (fn), trace (table: record scheduling)
+function M.new(cfg)
+    cfg = cfg or {}
+    local P = {
+        api = cfg.api,
+        load_json = cfg.load_json or (json and json.load_file),
+        glob = cfg.glob or (fs and fs.glob),
+        rng = cfg.rng or math.random,
+        log = cfg.log,
+        trace = cfg.trace,
+        lead = cfg.lead or M.LEAD,
+        lib = { list = {}, by_id = {} },
+        scan = { done = false },
+        theme = "random", pool = nil, volume = 70, riser_on = true, vol_dirty = true,
+        last_random = nil,
+        T = nil, music = nil, riser = nil,
+        state = "off", want = "off", test = nil,
+        p = 0.0, rank = 0, rtpc_t = -1e9, rtpc_p = -1.0,
+        streams = {}, nstreams = 0, loads_left = 0,
+        stats = { segments = 0, switches = 0, loads = 0, unloads = 0, plays = 0, play_fail = 0, volume_calls = 0 },
+        err = "", avail = nil, avail_why = "", disabled = false, logged = {},
+    }
+    return P
+end
+
+local function plog(P, once_key, msg)
+    if once_key then
+        if P.logged[once_key] then return end
+        P.logged[once_key] = true
+    end
+    if P.log then pcall(P.log, msg) end
+end
+
+local function A(P) return P.api or dhw_audio end
+
+-- true when every plugin call music.lua needs exists (an old DLL: false + reason, logged once)
+function M.available(P)
+    if P.avail == true then return true, "" end   -- only success is cached: the plugin may load after the first menu draw
+    local a = A(P)
+    if type(a) ~= "table" then
+        P.avail, P.avail_why = false, "DevilHunterWildsAudio.dll not loaded"
+    else
+        local missing
+        for i = 1, #REQUIRED do
+            if type(a[REQUIRED[i]]) ~= "function" then missing = REQUIRED[i]; break end
+        end
+        if missing then P.avail, P.avail_why = false, "the audio plugin is too old (no dhw_audio." .. missing .. ", needs 1.2.0)"
+        else P.avail, P.avail_why = true, "" end
+    end
+    if not P.avail then plog(P, "avail", "[DHW] music disabled: " .. P.avail_why) end
+    return P.avail, P.avail_why
+end
+
+-- the music group's gain: the volume setting (100 = unity, 200 = x2) times the track's makeup gain and head room
+-- (see M.head_room); the plugin caps it at 4 (1.2.1) and its output limiter catches the sum
+function M.group_gain(volume, T)
+    local g = max(0.0, (tonumber(volume) or 100) / 100)
+    if T then g = g * 10 ^ (((T.gain_db or 0) + (T.head_db or 0)) / 20) end
+    return g
+end
+
+-- true when our music would actually play at an engage (plugin ok, library scanned, at least one track): only then
+-- is Wilds' own battle music muted
+function M.can_play(P)
+    return P.scan.done and #P.lib.list > 0 and M.available(P) == true
+end
+
+-- the settings the player cares about (settings.v); cheap, call every frame
+function M.configure(P, v)
+    local vol = v.music_volume
+    if type(vol) == "number" and vol ~= P.volume then P.volume = vol; P.vol_dirty = true end
+    P.riser_on = v.music_riser ~= false
+    P.theme = v.music_theme or "random"
+    P.pool = v.music_random_pool
+end
+
+-- ------------------------------------------------------------------ playlist cursor (port of preview_mix.Cursor)
+
+local function find_item(items, target, path)
+    for i = 1, #items do
+        local it = items[i]
+        path[#path + 1] = it
+        if ik(it.item_id) == target then return path end
+        if it.children then
+            local r = find_item(it.children, target, path)
+            if r then return r end
+        end
+        path[#path] = nil
+    end
+    return nil
+end
+
+-- Returns a function giving (item_id, segment_id) per call, nil when the playlist is over.
+local function new_cursor(P, items, jump_to)
+    local rng = P.rng
+    local last, step = {}, {}
+    local yield = coroutine.yield
+    local visit
+    local function inf(n) if n == nil or n == 0 then return 1000000 end return n end
+    visit = function(it)
+        if it.segment then
+            local sid, iid = ik(it.segment), ik(it.item_id)
+            for _ = 1, inf(it.loop) do yield(iid, sid) end
+            return
+        end
+        local kids = it.children
+        if not kids or #kids == 0 then return end
+        local id = ik(it.item_id)
+        local mode = it.mode
+        local av = truthy(it.avoid_repeat)
+        for _ = 1, inf(it.loop) do
+            if mode == "StepRandom" then
+                local pool = kids
+                if av and #kids > 1 then
+                    pool = {}
+                    for i = 1, #kids do if ik(kids[i].item_id) ~= last[id] then pool[#pool + 1] = kids[i] end end
+                end
+                local sum = 0
+                for i = 1, #pool do sum = sum + (pool[i].weight or 1) end
+                local r = rng() * sum
+                local pick = pool[#pool]
+                for i = 1, #pool do
+                    r = r - (pool[i].weight or 1)
+                    if r < 0 then pick = pool[i]; break end
+                end
+                last[id] = ik(pick.item_id)
+                visit(pick)
+            elseif mode == "StepSequence" then
+                local i = step[id] or 0
+                step[id] = (i + 1) % #kids
+                visit(kids[i + 1])
+            elseif mode == "ContinuousRandom" then
+                local order = {}
+                for i = 1, #kids do order[i] = kids[i] end
+                for i = #order, 2, -1 do
+                    local j = floor(rng() * i) + 1
+                    order[i], order[j] = order[j], order[i]
+                end
+                for i = 1, #order do visit(order[i]) end
+            else
+                for i = 1, #kids do visit(kids[i]) end
+            end
+        end
+    end
+    local path = jump_to and find_item(items, jump_to, {}) or nil
+    local co
+    if path then
+        co = coroutine.wrap(function()
+            visit(path[#path])
+            local parent = path[#path - 1]
+            if not parent then return end
+            local idx = 0
+            for i = 1, #parent.children do if parent.children[i] == path[#path] then idx = i; break end end
+            for i = idx + 1, #parent.children do visit(parent.children[i]) end
+            while true do visit(parent) end   -- DMC5's loops are infinite: keep visiting the enclosing group
+        end)
+    else
+        co = coroutine.wrap(function()
+            for i = 1, #items do visit(items[i]) end
+        end)
+    end
+    local done = false
+    return function()
+        if done then return nil end
+        local a, b = co()
+        if b == nil then done = true; return nil end
+        return a, b
+    end
+end
+
+-- ------------------------------------------------------------------ track (one manifest, prepared)
+
+local function prep_rules(list)
+    local out = {}
+    for i = 1, #(list or {}) do
+        local r = list[i]
+        local pr = { src = {}, dst = {}, sync = r.src_sync or "Immediate", post = truthy(r.play_post_exit) }
+        for _, s in ipairs(r.src or {}) do pr.src[ik(s)] = true end
+        for _, d in ipairs(r.dst or {}) do pr.dst[ik(d)] = true end
+        pr.src_any, pr.dst_any = pr.src["-1"] == true, pr.dst["-1"] == true
+        local fo, fi = r.fade_out or {}, r.fade_in or {}
+        pr.fo_t, pr.fo_off, pr.fo_curve = (fo.time_ms or 0) / 1000, (fo.offset_ms or 0) / 1000, fo.curve or "Linear"
+        pr.fi_t, pr.fi_off = (fi.time_ms or 0) / 1000, (fi.offset_ms or 0) / 1000
+        pr.jump = r.jump_to_item ~= nil and ik(r.jump_to_item) or nil
+        pr.ts = type(r.transition_segment) == "table" and r.transition_segment.segment ~= nil and ik(r.transition_segment.segment) or nil
+        out[#out + 1] = pr
+    end
+    return out
+end
+
+local function new_layer(name, spec, T)
+    return { name = name, T = T, rules = prep_rules(spec.rules), meter = spec.meter or { tempo = 120, beats_per_bar = 4 },
+        props_db = (spec.props and spec.props.Volume) or 0, node = nil, cursor = nil, queue = {}, sync_until = -1e9 }
+end
+
+-- Gain staging (2026-12-09): the plugin caps a voice's volume at 1.0, so a stem whose own gain (layer + playlist +
+-- segment + stem dB, + the makeup gain) went above 0 dB was silently cut back (Nero lost 7 dB of its 9.5 dB makeup,
+-- the jukebox tracks all of it). Now every stem plays at its gain minus the track's head room (the highest stem gain,
+-- >= 0), so no voice passes 1.0, and the head room plus the makeup gain go on the music group, which mixes in float
+-- (up to x4 in plugin 1.2.1; the output limiter catches the sum).
+function M.head_room(m)
+    local nodes = m.nodes or {}
+    local layer = -1e9
+    for _, spec in ipairs({ m.switch or false, m.riser or false }) do
+        if spec then
+            local v = tonumber(spec.props and spec.props.Volume) or 0
+            if v > layer then layer = v end
+        end
+    end
+    if layer < -1e8 then layer = 0 end
+    local best = -1e9
+    local function seg_max(s, pl_db)
+        for _, st in ipairs(s.stems or {}) do
+            if st.file then
+                local b = layer + pl_db + (tonumber(s.volume_db) or 0) + (tonumber(st.volume_db) or 0)
+                if b > best then best = b end
+            end
+        end
+    end
+    local function walk(items, pl_db)
+        for _, it in ipairs(items or {}) do
+            local s = it.segment and nodes[ik(it.segment)]
+            if s then seg_max(s, pl_db) end
+            walk(it.children, pl_db)
+        end
+    end
+    for _, n in pairs(nodes) do
+        if n.type == "playlist" then walk(n.items, tonumber(n.volume_db) or 0)
+        elseif n.type == "segment" then seg_max(n, 0) end
+    end
+    return best > 0 and best or 0.0
+end
+
+local function build_track(P, id)
+    local ok, m = pcall(P.load_json, M.DATA .. id .. "/manifest.json")
+    if not ok or type(m) ~= "table" or type(m.nodes) ~= "table" or type(m.states) ~= "table" or type(m.switch) ~= "table" then
+        return nil, "manifest of " .. id .. " missing or unreadable"
+    end
+    -- mix_gain_db: the track's makeup gain from tools\music\normalize_music.py (DMC5's stems lack its bus gains and are
+    -- ~10 dB quiet); clamped 0..24 dB, 0 when the tool hasn't run
+    local gain = tonumber(m.mix_gain_db) or 0.0
+    if gain ~= gain then gain = 0.0 end
+    gain = max(0.0, min(24.0, gain))
+    local T = { id = id, m = m, nodes = m.nodes, straight = track_type(m) == "straight", gain_db = gain,
+        head_db = M.head_room(m), stream_prefix = "dhw_music/" .. id .. "/", files_prefix = M.FILES .. id .. "/" }
+    local st = m.states
+    T.pre_key, T.outro_key, T.off_key, T.silence_key = ik(st.pre_combat), ik(st.outro), ik(st.off), ik(st.silence)
+    T.combat_key = {}
+    local names = m.rank_names or { "SR_E", "SR_D", "SR_C", "SR_B", "SR_A", "SR_S", "SR_SS", "SR_SSS" }
+    for i = 1, 8 do T.combat_key[i] = ik((st.combat_by_rank or {})[names[i]]) or T.pre_key end
+    if m.riser and not T.straight then
+        T.riser_on_key = {}
+        for i = 1, 8 do T.riser_on_key[i] = ik((m.riser.on_by_rank or {})[names[i]]) end
+        T.riser_off = ik(m.riser.off)
+    end
+    return T
+end
+
+-- ------------------------------------------------------------------ streams (loaded ahead, unloaded when unused)
+
+local function acquire(P, sr)
+    local e = P.streams[sr.name]
+    if not e then
+        e = { refs = 0, loaded = false, failed = false, path = sr.path }
+        P.streams[sr.name] = e
+        P.nstreams = P.nstreams + 1
+    end
+    e.refs = e.refs + 1
+    sr.ref = e
+end
+
+local function load_stem(P, sr)
+    local e = sr.ref
+    if e.loaded or e.failed then sr.ok = e.loaded; return end
+    local ok, res, msg = pcall(A(P).load_stream, sr.name, e.path, M.VOICES)
+    P.stats.loads = P.stats.loads + 1
+    if ok and res == true then
+        e.loaded, sr.ok = true, true
+    else
+        e.failed, sr.ok = true, false
+        P.err = "load_stream failed for " .. sr.path .. ": " .. tostring(ok and msg or res)
+        plog(P, "load:" .. sr.name, "[DHW] music: " .. P.err)
+    end
+end
+
+local function release_stems(P, inst)
+    if inst.released then return end
+    inst.released = true
+    for i = 1, #inst.stems do
+        local sr = inst.stems[i]
+        local e = sr.ref
+        e.refs = e.refs - 1
+        if e.refs <= 0 then
+            if e.loaded then
+                pcall(A(P).unload, sr.name)
+                P.stats.unloads = P.stats.unloads + 1
+            end
+            if P.streams[sr.name] == e then P.streams[sr.name] = nil; P.nstreams = P.nstreams - 1 end
+        end
+    end
+end
+
+-- ------------------------------------------------------------------ RTPC
+
+local function curve_at(pts, x)
+    local n = #pts
+    if x <= pts[1][1] then return pts[1][2] end
+    for i = 1, n - 1 do
+        local a, b = pts[i], pts[i + 1]
+        if x <= b[1] then
+            if a[3] == "Constant" or b[1] == a[1] then return a[2] end
+            return a[2] + (b[2] - a[2]) * (x - a[1]) / (b[1] - a[1])
+        end
+    end
+    return pts[n][2]
+end
+M.curve_at = curve_at
+
+local function stem_gain(sr, p)
+    local g = sr.base
+    local c = sr.curves
+    for i = 1, #c do g = g * curve_at(c[i], p) end
+    return g
+end
+
+-- ------------------------------------------------------------------ segments (instances on the engine timeline)
+
+local function tr(P, t) local tt = P.trace; if tt then tt[#tt + 1] = t end end
+
+local function add_segment(P, L, segid, entry_abs, owner, fade_in)
+    local T = L.T
+    local s = T.nodes[segid]
+    if not s then return nil end
+    local entry = (s.entry_ms or 0) / 1000
+    local dur = (s.duration_ms or 0) / 1000
+    local exit_ = (s.exit_ms or s.duration_ms or 0) / 1000
+    local inst = { layer = L, segid = segid, seg = s, start = entry_abs - entry, entry = entry, exit = exit_, dur = dur,
+        owner = owner, state = 0, stems = {}, fade_in = fade_in and fade_in.time or nil }
+    local pl = owner and T.nodes[owner] or nil
+    if pl and pl.type ~= "playlist" then pl = nil end
+    local base_db = L.props_db + (s.volume_db or 0) + (pl and pl.volume_db or 0) - T.head_db   -- <= 0 dB per voice
+    local stems = s.stems or {}
+    for i = 1, #stems do
+        local st = stems[i]
+        if st.file then
+            local sr = { name = T.stream_prefix .. st.file, path = T.files_prefix .. st.file,
+                base = 10 ^ ((base_db + (st.volume_db or 0)) / 20), curves = {}, ok = true }
+            local function add(list)
+                for j = 1, #(list or {}) do
+                    if list[j].param == "Volume" and list[j].curve_gain then sr.curves[#sr.curves + 1] = list[j].curve_gain end
+                end
+            end
+            add(st.rtpc); add(pl and pl.rtpc); add(s.rtpc)
+            acquire(P, sr)
+            inst.stems[#inst.stems + 1] = sr
+        end
+    end
+    L.queue[#L.queue + 1] = inst
+    P.stats.segments = P.stats.segments + 1
+    tr(P, { kind = "seg", layer = L.name, seg = segid, entry = entry_abs, start = inst.start, owner = owner })
+    return inst
+end
+
+local function inst_end(inst)
+    local e = inst.start + inst.dur
+    if inst.cut and inst.cut < e then e = inst.cut end
+    return e
+end
+
+local function apply_cut(P, inst)
+    local a = A(P)
+    for i = 1, #inst.stems do
+        local h = inst.stems[i].handle
+        if h then
+            -- plugin 1.2.0: a hard stop can click, so every audible stop gets at least a short fade (it ends at the cut time)
+            local f = inst.cut_fade
+            if not f or f < M.MIN_STOP_FADE then f = M.MIN_STOP_FADE end
+            pcall(a.stop_at, h, inst.cut, f)
+        end
+    end
+end
+
+-- stop the voices at t (fade ends at t); keeps an earlier cut that is already set
+local function set_cut(P, inst, t, fade)
+    if inst.cut and inst.cut <= t then return end
+    inst.cut, inst.cut_fade = t, fade
+    if inst.state == 2 then apply_cut(P, inst) end
+end
+
+local function drop_inst(P, inst, now)
+    if inst.state == 2 then
+        local a = A(P)
+        for i = 1, #inst.stems do
+            local h = inst.stems[i].handle
+            if h then pcall(a.stop_at, h, now + M.MIN_STOP_FADE, M.MIN_STOP_FADE) end
+        end
+    end
+    release_stems(P, inst)
+end
+
+local function current(L, now)
+    local q = L.queue
+    for i = 1, #q do
+        local inst = q[i]
+        if inst.start + inst.entry <= now and now < inst.start + inst.exit then return inst end
+    end
+    return nil
+end
+
+local function find_rule(L, src, dst)
+    local best, bs = nil, -1
+    local rules = L.rules
+    for i = 1, #rules do
+        local r = rules[i]
+        local s = src ~= nil and r.src[src] == true
+        local d = dst ~= nil and r.dst[dst] == true
+        if (s or r.src_any) and (d or r.dst_any) then
+            local score = (s and 2 or 0) + (d and 1 or 0)
+            if score > bs then best, bs = r, score end
+        end
+    end
+    return best
+end
+
+local function start_node(P, L, dst, entry_at, r, fade_in)
+    local n = dst and L.T.nodes[dst] or nil
+    L.node, L.cursor = dst, nil
+    if not n or n.silent then return end
+    if n.type == "segment" then
+        add_segment(P, L, dst, entry_at, dst, fade_in)
+        return
+    end
+    local cur = new_cursor(P, n.items or {}, r and r.jump or nil)
+    local _, seg = cur()
+    if seg then
+        L.cursor = cur
+        add_segment(P, L, seg, entry_at, dst, fade_in)
+    end
+end
+
+local function bar_beat(L, inst)
+    local mt = inst.seg.meter or L.meter
+    local beat = 60.0 / mt.tempo
+    return beat * (mt.beats_per_bar or 4), beat
+end
+
+-- Move a layer to node `dst`: the sync point, the fade / cut of what sounds, the transition segment, the new node.
+local function switch_to(P, L, dst, now)
+    if dst == L.node then return end
+    local r = find_rule(L, L.node, dst)
+    local cur = current(L, now)
+    local sync = now + P.lead
+    local mode = r and r.sync or "Immediate"
+    local nd = L.node and L.T.nodes[L.node] or nil
+    if cur and L.node ~= nil and not (nd and nd.silent) then
+        local seg_entry, seg_exit = cur.start + cur.entry, cur.start + cur.exit
+        if mode == "NextBar" or mode == "NextBeat" or mode == "NextGrid" then
+            local bar, beat = bar_beat(L, cur)
+            local step = (mode == "NextBeat") and beat or bar
+            local k = ceil((now - seg_entry) / step - 1e-6)
+            sync = min(seg_entry + k * step, seg_exit)
+        elseif mode == "ExitMarker" then
+            sync = seg_exit
+        elseif mode == "NextUserMarker" or mode == "NextMarker" then
+            local cues = cur.seg.cues_ms or {}
+            local pick
+            for i = 1, #cues do
+                local c = cur.start + cues[i] / 1000
+                if c > now + 0.001 and (pick == nil or c < pick) then pick = c end
+            end
+            sync = pick or seg_exit
+        end
+    else
+        mode = "Immediate"
+    end
+    local fo_t = r and r.fo_t or 0
+    local fo_off = r and r.fo_off or 0
+    local q = L.queue
+    local n, j = #q, 0
+    for i = 1, n do
+        local inst = q[i]
+        if inst.start >= sync and inst ~= cur then
+            drop_inst(P, inst, now)
+        else
+            if fo_t > 0 then
+                set_cut(P, inst, sync + fo_off, fo_t)
+            else
+                local post = r and r.post and abs(sync - (inst.start + inst.exit)) < 0.001
+                if not post then set_cut(P, inst, sync, nil) end
+            end
+            j = j + 1
+            q[j] = inst
+        end
+    end
+    for i = j + 1, n do q[i] = nil end
+    P.stats.switches = P.stats.switches + 1
+    tr(P, { kind = "switch", layer = L.name, from = L.node, to = dst, sync = sync, mode = mode, fade = fo_t,
+        via = r and r.ts or nil })
+    L.sync_until = sync
+    local fade_in = nil
+    if r and r.fi_t > 0 then fade_in = { time = r.fi_t, at = sync + r.fi_off } end
+    local entry_at = sync
+    if r and r.ts then
+        local ti = add_segment(P, L, r.ts, sync, "transition", nil)
+        if ti then entry_at = ti.start + ti.exit end
+        L.node = nil
+    end
+    start_node(P, L, dst, entry_at, r, fade_in)
+end
+
+-- keep the playlist chained: the next segment's entry cue goes on the last one's exit cue
+local function fill(P, L, now)
+    local cur = L.cursor
+    if not cur then return end
+    local q = L.queue
+    for _ = 1, 8 do
+        local last = q[#q]
+        if last and last.start + last.exit > now + P.fill_ahead then return end
+        local _, seg = cur()
+        if not seg then L.cursor = nil; return end
+        local at = last and (last.start + last.exit) or now
+        add_segment(P, L, seg, at, L.node, nil)
+    end
+end
+
+local function start_inst(P, inst, now)
+    local a = A(P)
+    local tp, off = inst.start, 0.0
+    if tp < now + M.MIN_AHEAD then off = now + M.MIN_AHEAD - tp; tp = now + M.MIN_AHEAD end
+    inst.state = 2
+    if off >= inst.dur - 0.05 then return end   -- already over (a long stall)
+    for i = 1, #inst.stems do
+        local sr = inst.stems[i]
+        if sr.ok then
+            local g = stem_gain(sr, P.p)
+            local ok, h, err = pcall(a.play_at, sr.name, tp, g, inst.fade_in, off)
+            if ok and h then
+                sr.handle, sr.last = h, g
+                P.stats.plays = P.stats.plays + 1
+            else
+                P.stats.play_fail = P.stats.play_fail + 1
+                P.err = "play_at " .. sr.path .. ": " .. tostring(ok and err or h)
+                plog(P, "play:" .. sr.name, "[DHW] music: " .. P.err)
+            end
+        end
+    end
+    if inst.cut then apply_cut(P, inst) end
+end
+
+local function service_layer(P, L, now)
+    local q = L.queue
+    -- release what is over
+    local n, j = #q, 0
+    for i = 1, n do
+        local inst = q[i]
+        if now >= inst_end(inst) + M.END_MARGIN then
+            release_stems(P, inst)
+        else
+            j = j + 1
+            q[j] = inst
+        end
+    end
+    for i = j + 1, n do q[i] = nil end
+    -- load ahead, then schedule
+    for i = 1, #q do
+        local inst = q[i]
+        if inst.state < 2 then
+            local lead = inst.start - now
+            if inst.state == 0 and lead <= M.LOAD_AHEAD then
+                local need = #inst.stems
+                if P.loads_left >= need or lead <= M.PLAN_AHEAD then
+                    P.loads_left = P.loads_left - need
+                    for k = 1, need do load_stem(P, inst.stems[k]) end
+                    inst.state = 1
+                end
+            end
+            if inst.state == 1 and lead <= M.PLAN_AHEAD then start_inst(P, inst, now) end
+        end
+    end
+end
+
+local function rtpc_layer(P, L, now, p)
+    local a = A(P)
+    local q = L.queue
+    for i = 1, #q do
+        local inst = q[i]
+        if inst.state == 2 and now < inst_end(inst) then
+            local stems = inst.stems
+            for k = 1, #stems do
+                local sr = stems[k]
+                if sr.handle and #sr.curves > 0 then
+                    local g = stem_gain(sr, p)
+                    if abs(g - sr.last) > 0.001 then
+                        sr.last = g
+                        pcall(a.set_voice_volume, sr.handle, g)
+                        P.stats.volume_calls = P.stats.volume_calls + 1
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ------------------------------------------------------------------ track choice and engage
+
+local function installed(P, id) return P.lib.by_id[id] ~= nil end
+
+-- the theme setting -> a track id: a fixed track, or Random from the pool (never the previous pick if 2+ are ticked)
+function M.pick_track(P)
+    if not P.scan.done then M.scan_all(P) end
+    local th = P.theme
+    if th ~= "random" and installed(P, th) then return th end
+    local cand = {}
+    local pool = P.pool
+    if type(pool) == "table" then
+        local seen = {}
+        for i = 1, #pool do
+            local id = pool[i]
+            if installed(P, id) and not seen[id] then seen[id] = true; cand[#cand + 1] = id end
+        end
+    end
+    if #cand == 0 then
+        for i = 1, #M.FOUR do if installed(P, M.FOUR[i]) then cand[#cand + 1] = M.FOUR[i] end end
+    end
+    if #cand == 0 and #P.lib.list > 0 then cand[1] = P.lib.list[1].id end
+    if #cand == 0 then return nil end
+    if #cand >= 2 and P.last_random then
+        local out = {}
+        for i = 1, #cand do if cand[i] ~= P.last_random then out[#out + 1] = cand[i] end end
+        cand = out
+    end
+    local id = cand[min(#cand, floor(P.rng() * #cand) + 1)]
+    P.last_random = id
+    return id
+end
+
+local function engage(P)
+    local id = M.pick_track(P)
+    if not id then P.err = "no music tracks found (run the extractor)"; plog(P, "none", "[DHW] music: " .. P.err); return false end
+    local T, why = build_track(P, id)
+    if not T then P.err = why; plog(P, "build:" .. id, "[DHW] music: " .. why); return false end
+    P.T = T
+    P.vol_dirty = true   -- the group gain carries this track's makeup gain and head room
+    P.music = new_layer("music", T.m.switch, T)
+    P.riser = (T.riser_on_key and T.m.riser) and new_layer("riser", T.m.riser, T) or nil
+    if P.riser then P.riser.node = T.riser_off end   -- DMC5 starts with the riser silent: coming in later gets the 2 s fade-in rule
+    P.err = ""
+    P.riser_latch = false
+    plog(P, nil, "[DHW] music: track " .. id .. " (" .. (T.m.title or "?") .. ", " .. (T.straight and "straight" or "dynamic") .. ")")
+    return true
+end
+
+local function layers_empty(P)
+    if P.music and (#P.music.queue > 0 or P.music.cursor) then return false end
+    if P.riser and (#P.riser.queue > 0 or P.riser.cursor) then return false end
+    return true
+end
+
+local function apply_state(P, now, rank)
+    local want = P.want
+    local T = P.T
+    if want == "pre" or want == "combat" then
+        if not T then
+            if not engage(P) then P.want, P.state = "off", "off"; return end
+            T = P.T
+        end
+        if want == "pre" then P.riser_latch = false end
+        local key = (want == "pre") and T.pre_key or T.combat_key[rank + 1]
+        switch_to(P, P.music, key, now)
+        P.state = want
+        return
+    end
+    if not T then P.state, P.want = "off", "off"; return end
+    -- outro / off / silence: only meaningful while something plays
+    local key = (want == "outro") and T.outro_key or (want == "silence" and T.silence_key or T.off_key)
+    switch_to(P, P.music, key, now)
+    if P.riser then switch_to(P, P.riser, T.riser_off, now) end
+    P.state = (want == "outro") and "outro" or "off"
+    if want ~= "outro" then P.want = "off" end
+end
+
+-- ------------------------------------------------------------------ public control
+
+-- state: "off" | "pre" | "combat" | "outro" | "silence" (silence = cart / quest end: a 1.5 s fade)
+function M.set_battle(P, state)
+    if state == "off" or state == "pre" or state == "combat" or state == "outro" or state == "silence" then P.want = state end
+end
+
+-- quest end / cart / script events: stop with the track's own fade
+function M.end_battle(P)
+    P.test = nil
+    if P.state ~= "off" or P.want ~= "off" then P.want = "silence" end
+end
+
+function M.test_start(P)
+    P.test = { t0 = nil }
+    P.want = "pre"
+end
+
+function M.test_stop(P)
+    if not P.test then return end
+    P.test = nil
+    if P.state == "pre" or P.state == "combat" then P.want = "outro" end
+end
+
+-- everything fades out over fade_s (0 = cut) and is released as it ends
+function M.stop_all(P, fade_s)
+    P.test, P.want, P.state = nil, "off", "off"
+    local ok, now = pcall(function() return A(P).time() end)
+    if not ok or type(now) ~= "number" then now = 0.0 end
+    fade_s = fade_s or 0.0
+    for _, L in ipairs({ P.music or false, P.riser or false }) do
+        if L then
+            local q = L.queue
+            local n, j = #q, 0
+            for i = 1, n do
+                local inst = q[i]
+                if inst.state < 2 then drop_inst(P, inst, now)
+                else
+                    set_cut(P, inst, now + fade_s, fade_s > 0 and fade_s or nil)
+                    j = j + 1; q[j] = inst
+                end
+            end
+            for i = j + 1, n do q[i] = nil end
+            L.node, L.cursor = nil, nil
+        end
+    end
+end
+
+-- script reset: stop and unload at once
+function M.shutdown(P)
+    P.test, P.want, P.state = nil, "off", "off"
+    local a = A(P)
+    if type(a) == "table" and type(a.unload) == "function" then
+        for name in pairs(P.streams) do pcall(a.unload, name) end
+    end
+    P.streams, P.nstreams = {}, 0
+    P.T, P.music, P.riser = nil, nil, nil
+end
+
+function M.busy(P)
+    return P.T ~= nil or P.want ~= "off" or P.test ~= nil
+end
+
+-- ------------------------------------------------------------------ the frame
+
+function M.update(P, t, rank, gauge)
+    if P.T == nil and P.want == "off" then return end
+    local ok_av = M.available(P)
+    if not ok_av then P.want, P.state, P.test = "off", "off", nil; return end
+    local a = A(P)
+    local okt, now = pcall(a.time)
+    if not okt or type(now) ~= "number" then
+        P.err = "dhw_audio.time failed"; plog(P, "time", "[DHW] music: " .. P.err)
+        P.want, P.state, P.test = "off", "off", nil
+        return
+    end
+    if rank == nil or rank < 0 then rank = 0 elseif rank > 7 then rank = 7 end
+    rank = floor(rank)
+    if gauge == nil or gauge < 0 then gauge = 0.0 elseif gauge > 1 then gauge = 1.0 end
+    -- DMC5 (confirmed live): p = rank + fill, but S, SS and SSS share one 3000-point scale, so their fill counts a third
+    local p = rank + gauge
+    if rank >= 5 then p = rank + gauge / 3 end
+    P.p, P.rank = p, rank
+    P.fill_ahead = M.FILL_AHEAD
+    P.loads_left = M.LOADS_PER_FRAME
+
+    if P.vol_dirty and (P.T or P.want ~= "off") then
+        P.vol_dirty = false
+        pcall(a.set_group_volume, M.GROUP, M.group_gain(P.volume, P.T))
+    end
+    local test = P.test
+    if test then
+        if test.t0 == nil then test.t0 = t end
+        if P.want == "pre" and P.state == "pre" and t - test.t0 >= M.TEST_COMBAT_AFTER then P.want = "combat" end
+    end
+    if P.want ~= P.state then apply_state(P, now, rank) end
+    local T = P.T
+    if not T then return end
+    local boss = M.THEME_MODE[T.id] == "boss"
+    if boss then P.p = 0.0; p = 0.0 end   -- boss mode: the RTPC stays 0 (rank still switches low / high)
+    local ML, RL = P.music, P.riser
+    if P.state == "combat" and not T.straight then
+        local tgt = T.combat_key[rank + 1]
+        if tgt ~= ML.node and now >= ML.sync_until then switch_to(P, ML, tgt, now) end
+    end
+    if RL and P.state ~= "off" then
+        -- Riser (DMC5, confirmed live): on from the start of full combat through A; off at the next bar once S is reached
+        -- (the high playlist); it stays off through drops below S and comes back only when the first segment of the low
+        -- playlist plays again (after the high -> low transition segment).
+        if P.state == "combat" and (M.RISER_REARM[T.id] or "marker") == "marker" then
+            if rank >= 5 then
+                P.riser_latch = true
+            elseif P.riser_latch then
+                local cur = current(ML, now)
+                if cur and ML.node == T.combat_key[rank + 1] and cur.owner == ML.node then P.riser_latch = false end
+            end
+        end
+        local tgt = T.riser_off
+        if P.riser_on and P.state == "combat" and rank >= 1 and not P.riser_latch and not boss then tgt = T.riser_on_key[rank + 1] or T.riser_off end
+        if tgt ~= RL.node and now >= RL.sync_until then switch_to(P, RL, tgt, now) end
+    end
+    fill(P, ML, now)
+    service_layer(P, ML, now)
+    if RL then fill(P, RL, now); service_layer(P, RL, now) end
+    if now - P.rtpc_t >= M.RTPC_PERIOD or abs(p - P.rtpc_p) > M.RTPC_DELTA then
+        P.rtpc_t, P.rtpc_p = now, p
+        if not T.straight then
+            rtpc_layer(P, ML, now, p)
+            if RL then rtpc_layer(P, RL, now, p) end
+        end
+    end
+    if (P.state == "outro" or P.state == "off") and layers_empty(P) then
+        -- finished: free the manifest; an engage later loads again
+        P.T, P.music, P.riser = nil, nil, nil
+        P.state, P.want = "off", "off"
+    end
+end
+
+-- text for the menu
+function M.status(P)
+    local ok, why = M.available(P)
+    if not ok then return "unavailable: " .. why end
+    local s = P.state
+    if P.T then
+        local nq = (P.music and #P.music.queue or 0) + (P.riser and #P.riser.queue or 0)
+        s = s .. ", track " .. P.T.id .. ", " .. nq .. " segments queued, " .. P.nstreams .. " streams"
+    end
+    if P.err ~= "" then s = s .. " | " .. P.err end
+    return s
+end
+
+return M

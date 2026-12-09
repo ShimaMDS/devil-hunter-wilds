@@ -1,0 +1,11 @@
+# Built or Capcom-derived: never in this repo (they ship only in the release zip)
+native/build/
+src/reframework/plugins/
+src/reframework/images/
+src/reframework/data/
+release/
+*.dll
+*.png
+*.ogg
+*.wav
+*.flac

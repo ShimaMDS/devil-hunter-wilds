@@ -1,0 +1,783 @@
+-- Tests of the B4 music player (music.lua) against a fake dhw_audio 1.2.0 and a fake clock.
+-- Uses the real manifests in ..\..\reframework\data\DevilHunterWilds\music\ (the extracted DMC5 tracks) when present, and
+-- compares the scheduler with the reference log of tools\music\preview_mix.py (art\sound\dmc5-music\preview_nero.txt).
+-- Run from .claude\dhw:  lua54 tests\music_test.lua
+package.path = "src/reframework/autorun/?.lua;" .. package.path
+
+local music = require("DevilHunterWilds.music")
+
+local cases, skipped = 0, 0
+local function check(cond, what)
+    if not cond then error("FAIL: " .. what, 2) end
+end
+local function eq(a, b, what)
+    if a ~= b then error(("FAIL: %s (got %s, want %s)"):format(what, tostring(a), tostring(b)), 2) end
+end
+local function near(a, b, tol, what)
+    if type(a) ~= "number" or math.abs(a - b) > tol then error(("FAIL: %s (got %s, want %s +- %s)"):format(what, tostring(a), tostring(b), tostring(tol)), 2) end
+end
+local function case(name, fn)
+    cases = cases + 1
+    fn()
+    print("  ok    " .. name)
+end
+
+-- ------------------------------------------------------------------ a small JSON reader (manifests are plain JSON)
+
+local function decode(s)
+    local i = 1
+    local function ws() i = s:find("[^ \t\r\n]", i) or #s + 1 end
+    local val
+    local function str()
+        local out, j = {}, i + 1
+        while true do
+            local c = s:sub(j, j)
+            if c == '"' then i = j + 1; return table.concat(out) end
+            if c == "\\" then
+                local n = s:sub(j + 1, j + 1)
+                if n == "u" then out[#out + 1] = utf8.char(tonumber(s:sub(j + 2, j + 5), 16)); j = j + 6
+                else out[#out + 1] = ({ n = "\n", t = "\t", r = "\r", b = "\b", f = "\f" })[n] or n; j = j + 2 end
+            else out[#out + 1] = c; j = j + 1 end
+        end
+    end
+    val = function()
+        ws()
+        local c = s:sub(i, i)
+        if c == "{" then
+            local t = {}
+            i = i + 1; ws()
+            if s:sub(i, i) == "}" then i = i + 1; return t end
+            while true do
+                ws(); local k = str(); ws(); i = i + 1  -- ':'
+                t[k] = val(); ws()
+                local d = s:sub(i, i); i = i + 1
+                if d == "}" then return t end
+            end
+        elseif c == "[" then
+            local t = {}
+            i = i + 1; ws()
+            if s:sub(i, i) == "]" then i = i + 1; return t end
+            while true do
+                t[#t + 1] = val(); ws()
+                local d = s:sub(i, i); i = i + 1
+                if d == "]" then return t end
+            end
+        elseif c == '"' then return str()
+        elseif s:sub(i, i + 3) == "true" then i = i + 4; return true
+        elseif s:sub(i, i + 4) == "false" then i = i + 5; return false
+        elseif s:sub(i, i + 3) == "null" then i = i + 4; return nil
+        else
+            local num = s:match("^-?[%d.]+[eE]?[+-]?%d*", i)
+            i = i + #num
+            return math.tointeger(tonumber(num)) or tonumber(num)
+        end
+    end
+    return val()
+end
+
+local DATA_ROOT = "../../reframework/data/"
+local manifests = {}
+local function load_manifest(rel)
+    if manifests[rel] ~= nil then return manifests[rel] or nil end
+    local f = io.open(DATA_ROOT .. rel, "rb")
+    if not f then manifests[rel] = false; return nil end
+    local s = f:read("a"); f:close()
+    local m = decode(s)
+    -- the level cases below check the mix math at gain 0; normalize_music.py's makeup gain has its own case
+    if type(m) == "table" then m.mix_gain_db = nil end
+    manifests[rel] = m
+    return manifests[rel]
+end
+local HAVE_REAL = load_manifest("DevilHunterWilds/music/nero/manifest.json") ~= nil
+
+local function deep_copy(t)
+    if type(t) ~= "table" then return t end
+    local c = {}
+    for k, v in pairs(t) do c[k] = deep_copy(v) end
+    return c
+end
+
+-- ------------------------------------------------------------------ fakes
+
+local function fake_api(env)
+    local a = { calls = {}, handles = {}, nh = 0, loaded = {}, load_log = {}, unload_log = {}, vol_calls = 0, group = nil,
+        bad_play = 0, stops = {} }
+    a.time = function() return env.now end
+    a.load_stream = function(name, path, voices)
+        a.loaded[name] = path
+        local l = a.load_log[name]; if not l then l = {}; a.load_log[name] = l end
+        l[#l + 1] = { env.now, path, voices }
+        return true
+    end
+    a.unload = function(name)
+        local l = a.unload_log[name]; if not l then l = {}; a.unload_log[name] = l end
+        l[#l + 1] = env.now
+        a.loaded[name] = nil
+        return true
+    end
+    a.play_at = function(name, t, vol, fade, off)
+        if not a.loaded[name] then a.bad_play = a.bad_play + 1; return nil, "not loaded" end
+        a.nh = a.nh + 1
+        a.handles[a.nh] = { name = name, t = t, vol = vol, fade = fade, off = off or 0, call_time = env.now }
+        return a.nh
+    end
+    a.stop_at = function(h, t, fade)   -- plugin 1.2.0: one fader slot (the latest command wins); a fade longer than the time left is shortened
+        local hd = a.handles[h]
+        if not hd then return false end
+        if not fade or fade <= 0 then a.hard_stops = (a.hard_stops or 0) + 1 end
+        hd.stop, hd.stop_fade, hd.stop_call = t, fade, env.now
+        if fade and t - env.now < fade then hd.stop_fade = math.max(0, t - env.now) end
+        return true
+    end
+    a.set_voice_volume = function(h, v)
+        a.vol_calls = a.vol_calls + 1
+        a.handles[h].vol = v
+        return true
+    end
+    a.set_group_volume = function(n, v) a.group = v; return true end
+    a.length_frames = function() return 48000 * 30 end
+    return a
+end
+
+local function new_env(opts)
+    opts = opts or {}
+    local env = { now = 0.0, i = 0, rank = 0, gauge = 0.0, events = {}, ei = 1, trace = {}, logs = {} }
+    env.api = opts.api or fake_api(env)
+    local seed = opts.seed or 12345
+    env.P = music.new({
+        api = env.api,
+        load_json = opts.load_json or function(rel) return load_manifest(rel) end,
+        glob = opts.glob or false,
+        rng = opts.rng or function() seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 end,
+        log = function(m) env.logs[#env.logs + 1] = m end,
+        trace = env.trace,
+        lead = opts.lead,
+    })
+    env.P.glob = nil
+    env.P.theme = opts.theme or "nero"
+    return env
+end
+
+-- events: { {t, state, rank, gauge}, ... } sorted; frames at 60 Hz of the fake clock
+local function run_until(env, t1, extra)
+    local P = env.P
+    while true do
+        local t = env.i / 60
+        if t > t1 + 1e-9 then break end
+        env.now = t
+        while env.events[env.ei] and env.events[env.ei][1] <= t + 1e-9 do
+            local e = env.events[env.ei]
+            if e[2] then music.set_battle(P, e[2]) end
+            if e[3] then env.rank, env.gauge = e[3], e[4] or 0.0 end
+            env.ei = env.ei + 1
+        end
+        if extra then extra(env, t) end
+        music.update(P, t, env.rank, env.gauge)
+        env.i = env.i + 1
+    end
+end
+
+local function filter(trace, kind, layer)
+    local out = {}
+    for _, e in ipairs(trace) do
+        if e.kind == kind and (layer == nil or e.layer == layer) then out[#out + 1] = e end
+    end
+    return out
+end
+
+local function handles_of(env, seg_file_pat)
+    local out = {}
+    for h = 1, env.api.nh do
+        if env.api.handles[h].name:find(seg_file_pat, 1, true) then out[#out + 1] = env.api.handles[h] end
+    end
+    return out
+end
+
+-- ------------------------------------------------------------------ synthetic checks that need no extracted files
+
+case("curve_at: Wwise curve points, Constant holds, Linear interpolates, clamps at both ends", function()
+    local pts = { { 0, 1.0, "Constant" }, { 4.0, 1.0, "Linear" }, { 4.6, 0.3, "Linear" }, { 5.0, 0.0, "Constant" }, { 7.0, 0.0, "Linear" } }
+    eq(music.curve_at(pts, -1), 1.0, "before the first point")
+    eq(music.curve_at(pts, 2), 1.0, "constant stretch")
+    near(music.curve_at(pts, 4.3), 0.65, 1e-9, "linear")
+    eq(music.curve_at(pts, 9), 0.0, "after the last point")
+    local step = { { 0, 0.0, "Constant" }, { 3, 1.0, "Constant" } }
+    eq(music.curve_at(step, 2.9), 0.0, "constant holds the left value")
+end)
+
+case("ids: integer and float JSON ids give the same key", function()
+    eq(music.ik(5), "5"); eq(music.ik(5.0), "5"); eq(music.ik(790600267.0), "790600267"); eq(music.ik(nil), nil, "nil")
+end)
+
+case("old plugin (no play_at / set_group_volume): the feature disables itself, one log line, no calls", function()
+    local env = new_env({ api = { time = function() return 0 end, load_stream = function() return true end } })
+    music.set_battle(env.P, "pre")
+    run_until(env, 2)
+    local ok, why = music.available(env.P)
+    check(not ok and why:find("too old", 1, true), "reported: " .. tostring(why))
+    eq(#env.logs, 1, "one log line"); check(env.logs[1]:find("music disabled", 1, true), env.logs[1])
+    eq(env.P.want, "off", "stays off"); check(music.status(env.P):find("unavailable", 1, true), "status says unavailable")
+    local env2 = new_env({ api = {} })
+    music.set_battle(env2.P, "pre"); run_until(env2, 1)
+    eq(#env2.logs, 1, "no table of functions: one line too")
+end)
+
+-- ------------------------------------------------------------------ library and Random
+
+local function stub_lib()
+    -- every known id installed, with stub manifests (enough for the scan)
+    local env = new_env({ load_json = function(rel)
+        local id = rel:match("music/([^/]+)/manifest.json")
+        return { format = "dhw-music-1", title = "T " .. id, character = "C", nodes = {}, states = {}, type = (id == "nero" or id == "dante" or id == "v" or id == "vm") and "dynamic" or "straight",
+            riser = (id == "nero") and {} or nil }
+    end })
+    music.scan_all(env.P)
+    return env
+end
+
+case("library: scan finds the known ids, sorted in the known order; glob results are used when given", function()
+    local env = stub_lib()
+    eq(#env.P.lib.list, 20, "20 known tracks"); eq(env.P.lib.list[1].id, "nero", "Nero first"); eq(env.P.lib.list[5].id, "vm", "Silver Bullet fifth")
+    check(env.P.scan.done, "scan done")
+    local probes = {}
+    local env2 = new_env({ load_json = function(rel) probes[#probes + 1] = rel; return { format = "dhw-music-1", title = "X", nodes = {}, states = {} } end })
+    env2.P.glob = function(pat) return { "DevilHunterWilds\\music\\mytrack\\manifest.json", "DevilHunterWilds\\music\\nero\\manifest.json" } end
+    music.scan_all(env2.P)
+    eq(#env2.P.lib.list, 2, "only the globbed ones are probed"); check(env2.P.lib.by_id.mytrack ~= nil, "an unknown extracted track is offered too")
+    eq(env2.P.lib.list[1].id, "nero", "known order first")
+end)
+
+case("library: titles, games and types from the real manifests", function()
+    if not HAVE_REAL then skipped = skipped + 1; print("        (skipped: no extracted music)"); return end
+    local env = new_env()
+    music.scan_all(env.P)
+    eq(#env.P.lib.list, 20, "20 tracks"); check(env.P.lib.by_id.nero.type == "dynamic" and env.P.lib.by_id.vergil.type == "straight", "types inferred")
+    eq(env.P.lib.by_id.nero.label, "Nero - Devil Trigger", "character theme label")
+    eq(env.P.lib.by_id.vergil.label, "Vergil - Bury the Light", "Vergil")
+    eq(env.P.lib.by_id.vm.label, "Silver Bullet (DMC5)", "Silver Bullet")
+    eq(env.P.lib.by_id.dmc1_public_enemy.label, "Public Enemy (DMC1)", "DMC1")
+    eq(env.P.lib.by_id.dmc3se_vergil_battle_1.label, "Vergil Battle-1 (DMC3 SE)", "SE tag")
+    eq(env.P.lib.by_id.dmc4_the_time_has_come.label, "The Time Has Come (DMC4)", "DMC4")
+end)
+
+case("Random: never the same twice with 2+ ticked, pool of one, empty pool = the four, unknown ids ignored, fixed theme wins", function()
+    local env = stub_lib()
+    local P = env.P
+    P.theme, P.pool = "random", { "nero", "dante" }
+    local last, seen = nil, {}
+    for _ = 1, 60 do
+        local id = music.pick_track(P)
+        check(id ~= last, "no repeat: " .. tostring(id)); last = id; seen[id] = true
+    end
+    check(seen.nero and seen.dante and not seen.v, "both ticked tracks come up, nothing else")
+    P.pool = { "v" }
+    for _ = 1, 5 do eq(music.pick_track(P), "v", "pool of one repeats (nothing else to pick)") end
+    P.pool = {}
+    local four = {}
+    for _ = 1, 80 do four[music.pick_track(P)] = true end
+    check(four.nero and four.dante and four.v and four.vergil and not four.vm, "empty pool = the four character themes")
+    P.pool = { "not_installed", "dmc3_battle_1", "dmc3_battle_1" }
+    for _ = 1, 5 do eq(music.pick_track(P), "dmc3_battle_1", "uninstalled and duplicate ids ignored") end
+    P.theme = "vm"; eq(music.pick_track(P), "vm", "fixed theme")
+    P.theme = "gone"; check(music.pick_track(P) ~= nil, "a fixed theme that is not installed falls back to Random")
+    P.theme, P.pool = "random", nil
+    check(music.pick_track(P) ~= nil, "no pool at all: the four")
+end)
+
+if not HAVE_REAL then
+    print("music_test: extracted tracks not found under " .. DATA_ROOT .. "DevilHunterWilds/music; the scheduler cases are skipped")
+    print(("music_test: %d cases ok (%d skipped)"):format(cases, skipped + 1))
+    os.exit(0)
+end
+
+-- ------------------------------------------------------------------ the preview fight (Devil Trigger)
+
+local DEFAULT = {   -- tools\music\preview_mix.py SCRIPTS['default']: time, battle state, rank param (rank + gauge)
+    { 0, "on", 0.0 }, { 8, "on_fc", 1.0 }, { 30, "on_fc", 2.5 }, { 50, "on_fc", 3.6 }, { 65, "on_fc", 4.3 }, { 75, "on_fc", 4.9 },
+    { 78, "on_fc", 5.0 }, { 100, "on_fc", 6.2 }, { 118, "on_fc", 3.0 }, { 140, "on_fc", 4.6 }, { 150, "on_fc", 5.1 },
+    { 172, "off_outro", 5.1 },
+}
+local STATE = { on = "pre", on_fc = "combat", off_outro = "outro" }
+
+local fight = new_env({ lead = 0 })   -- lead 0: sync points exactly as the offline preview computes them
+for _, e in ipairs(DEFAULT) do
+    local rank = math.floor(e[3])
+    fight.events[#fight.events + 1] = { e[1], STATE[e[2]], rank, e[3] - rank }
+end
+run_until(fight, 195)
+local FA = fight.api
+
+case("preview fight: switches and segment entry times equal the offline preview's log (preview_nero.txt)", function()
+    local f = io.open("art/sound/dmc5-music/preview_nero.txt", "r")
+    if not f then skipped = skipped + 1; print("        (skipped: no preview log)"); return end
+    local want_sw, want_seg = {}, { music = {}, riser = {} }
+    for line in f:lines() do
+        local layer, from, to, at, mode, fade = line:match("^%s*[%d.]+ s%s+(%a+)%s+switch (%S+) %-> (%S+) at ([%d.]+) s %((%a+), fade%-out (%d+) ms")
+        if layer then
+            if from ~= "None" then
+                local sy = tonumber(at)
+                -- the log predates the riser rule confirmed in DMC5: after a drop it returns with the first low segment
+                -- (144.5 here: 141.5 cue + the 3 s transition), not at the hit (118)
+                if layer == "riser" and sy == 118.0 then sy = 144.5 end
+                if layer == "riser" and sy == 151.0 then sy = 150.5 end   -- its riser segment now enters at 144.5, so its bars fall 0.5 s earlier
+                want_sw[#want_sw + 1] = { layer = layer, to = to, sync = sy, mode = mode, fade = tonumber(fade) / 1000 }
+            end
+        else
+            local l2, entry = line:match("^%s*[%d.]+ s%s+(%a+)%s+seg %d+ %(%S+%) entry at ([%d.]+) s")
+            if l2 and tonumber(entry) <= (l2 == "riser" and 117 or 172.5) then local t = want_seg[l2]; t[#t + 1] = tonumber(entry) end
+        end
+    end
+    f:close()
+    local got_sw = {}
+    for _, e in ipairs(filter(fight.trace, "switch")) do
+        if e.from ~= nil then got_sw[#got_sw + 1] = e end
+    end
+    eq(#got_sw, #want_sw, "number of switches (not counting the first of each layer)")
+    for i = 1, #want_sw do
+        local w, g = want_sw[i], got_sw[i]
+        eq(g.layer, w.layer, "switch " .. i .. " layer"); eq(g.to, w.to, "switch " .. i .. " target")
+        near(g.sync, w.sync, 0.02, "switch " .. i .. " sync time"); eq(g.mode, w.mode, "switch " .. i .. " sync mode"); near(g.fade, w.fade, 1e-9, "switch " .. i .. " fade")
+    end
+    for _, layer in ipairs({ "music", "riser" }) do
+        local got = {}
+        for _, e in ipairs(filter(fight.trace, "seg", layer)) do if e.entry <= (layer == "riser" and 117 or 172.5) then got[#got + 1] = e.entry end end
+        table.sort(got); table.sort(want_seg[layer])
+        eq(#got, #want_seg[layer], layer .. ": number of segments")
+        for i = 1, #got do near(got[i], want_seg[layer][i], 0.011, layer .. " segment " .. i .. " entry time") end
+    end
+end)
+
+case("chaining: the next segment's entry cue sits on the previous exit cue; pre-entry overlaps the old tail", function()
+    -- the low loop's first segment 752481705 (entry 1.5 s, exit 25.5 s) follows the 15 s intro (exit 12 s) that began at 11.0
+    local segs = filter(fight.trace, "seg", "music")
+    local intro, nxt
+    for i, e in ipairs(segs) do
+        if e.seg == "545517580" then intro, nxt = e, segs[i + 1] end
+    end
+    near(intro.entry, 11.0, 0.011, "intro entry"); near(nxt.entry, 11.0 + 12.0, 0.011, "next entry = intro entry + (exit - entry)")
+    near(nxt.start, nxt.entry - 1.5, 1e-6, "its start is 1.5 s (pre-entry) earlier")
+    local h = handles_of(fight, "audio/752481705_")
+    check(#h >= 3, "three stems scheduled: " .. #h)
+    near(h[1].t, 21.5, 0.02, "scheduled on the audio clock at entry - pre-entry"); check(h[1].call_time < h[1].t - 2.0, "planned ahead of its start")
+    local intro_h = handles_of(fight, "audio/545517580_")
+    near(intro_h[1].t + 15.0, 26.0, 0.02, "the intro's tail (its 3 s post-exit) runs to 26.0, past the next start at 21.5")
+end)
+
+case("climb A -> S: the low playlist switches to the high one at the next bar, 1 s fade, stinger entry on the bar", function()
+    local sw
+    for _, e in ipairs(filter(fight.trace, "switch", "music")) do
+        if e.to == "243959345" and e.from == "790600267" and e.sync < 100 then sw = e; break end
+    end
+    check(sw, "switch found")
+    near(sw.sync, 78.5, 0.011, "next bar after 78.0 on the 1.5 s grid"); eq(sw.mode, "NextBar", "sync mode"); eq(sw.fade, 1.0, "fade")
+    local faded = 0
+    for h = 1, FA.nh do
+        local hd = FA.handles[h]
+        if hd.stop and math.abs(hd.stop - 79.5) < 0.02 and hd.stop_fade == 1.0 then faded = faded + 1 end
+    end
+    eq(faded, 3, "the three low stems playing at the switch fade out, the fade ending 1 s after the sync point")
+    local stingers = 0
+    for _, e in ipairs(filter(fight.trace, "seg", "music")) do
+        if math.abs(e.entry - 78.5) < 0.011 then stingers = stingers + 1 end
+    end
+    eq(stingers, 1, "one high-playlist stinger enters at the bar")
+end)
+
+case("drop SS -> B (hit): waits for the next custom cue (141.5), plays the transition segment, then the low loop's first segment", function()
+    local sw
+    for _, e in ipairs(filter(fight.trace, "switch", "music")) do
+        if e.to == "790600267" and e.from == "243959345" then sw = e; break end
+    end
+    check(sw, "switch found")
+    near(sw.sync, 141.5, 0.011, "next custom cue"); eq(sw.mode, "NextUserMarker", "mode"); eq(sw.via, "198926516", "via the transition segment")
+    local segs = filter(fight.trace, "seg", "music")
+    local ti
+    for i, e in ipairs(segs) do
+        if e.seg == "198926516" then ti = i end
+    end
+    near(segs[ti].entry, 141.5, 0.011, "transition enters at the cue")
+    eq(segs[ti + 1].seg, "752481705", "then the jump target (the low loop's first item)")
+    near(segs[ti + 1].entry, 141.5 + 3.0, 0.011, "after the transition's 3 s exit")
+    for h = 1, FA.nh do
+        local hd = FA.handles[h]
+        if hd.name:find("audio/598807467_", 1, true) then check(hd.stop == nil, "the high segment ending on the cue is not cut (post-exit plays out)") end
+    end
+    -- the 118 s hit did not cut the music at once: nothing was stopped between 118 and 141.5 by that switch
+    for h = 1, FA.nh do
+        local hd = FA.handles[h]
+        if hd.stop_call and hd.stop_call >= 118 and hd.stop_call < 141 and hd.stop and hd.stop < 141.4 then
+            check(hd.name:find("riser", 1, true) == nil and false, "unexpected early stop of " .. hd.name)
+        end
+    end
+end)
+
+case("riser: muted unless full combat with a rank; on at D with a 2 s fade-in, off at the next bar when S arrives", function()
+    local sw = filter(fight.trace, "switch", "riser")
+    near(sw[1].sync, 8.0, 0.011, "riser comes in with full combat"); eq(sw[1].mode, "Immediate", "immediately")
+    local riser_h = handles_of(fight, "audio/636976620_")
+    near(riser_h[1].fade, 2.0, 1e-9, "2 s fade-in")
+    near(sw[2].sync, 78.5, 0.011, "off at the bar where S arrives"); eq(sw[2].fade, 3.0, "3 s fade")
+    local pre_riser = 0
+    for _, e in ipairs(filter(fight.trace, "seg", "riser")) do if e.entry < 7.9 then pre_riser = pre_riser + 1 end end
+    eq(pre_riser, 0, "no riser segment before full combat")
+end)
+
+case("outro: at the next bar, 3 s fade of the battle music, outro segment plays; then everything is released", function()
+    local sw
+    for _, e in ipairs(filter(fight.trace, "switch", "music")) do if e.to == "219654574" then sw = e end end
+    near(sw.sync, 173.0, 0.011, "next bar after 172"); eq(sw.fade, 3.0, "fade")
+    eq(fight.P.state, "off", "state back to off after the outro"); eq(fight.P.T, nil, "manifest released")
+    eq(fight.P.nstreams, 0, "no stream left")
+    local n = 0
+    for _ in pairs(FA.loaded) do n = n + 1 end
+    eq(n, 0, "every stream unloaded")
+    eq(FA.bad_play, 0, "every play_at found its stream loaded first")
+end)
+
+case("streams: loaded 5 s before a segment starts, unloaded right after it ends", function()
+    local name = "dhw_music/nero/audio/752481705_0.flac"
+    local l = FA.load_log[name]
+    check(l and #l >= 1, "loaded")
+    near(21.5 - l[1][1], 5.0, 0.03, "first load 5 s ahead of the start (21.5)")
+    eq(l[1][2], "reframework/data/DevilHunterWilds/music/nero/audio/752481705_0.flac", "path handed to the plugin")
+    eq(l[1][3], 3, "voices")
+    local u = FA.unload_log[name]
+    check(u and #u >= 1, "unloaded")
+    check(u[1] >= 21.5 + 28.5 and u[1] < 21.5 + 28.5 + 1.0, "unloaded just after it ended (50.0): " .. tostring(u[1]))
+    -- never more than ~10 streams at once
+    local peak, cur = 0, 0
+    local evs = {}
+    for nm, ll in pairs(FA.load_log) do for _, x in ipairs(ll) do evs[#evs + 1] = { x[1], 1 } end end
+    for nm, ll in pairs(FA.unload_log) do for _, x in ipairs(ll) do evs[#evs + 1] = { x, -1 } end end
+    table.sort(evs, function(a, b) if a[1] ~= b[1] then return a[1] < b[1] end return a[2] > b[2] end)
+    for _, e in ipairs(evs) do cur = cur + e[2]; if cur > peak then peak = cur end end
+    check(peak <= 12, "stream count stays small: peak " .. peak)
+end)
+
+-- ------------------------------------------------------------------ RTPC volumes
+
+local function db(x) return 10 ^ (x / 20) end
+
+case("RTPC: p = 3.5 and p = 4.6 give the manifest's layer volumes (main, build, swell, riser)", function()
+    local env = new_env()
+    env.events = { { 0.0, "combat", 3, 0.5 } }
+    run_until(env, 1.0)
+    local main = handles_of(env, "audio/545517580_1.flac")[1]
+    local build = handles_of(env, "audio/545517580_0.flac")[1]
+    local swell = handles_of(env, "audio/545517580_2.flac")[1]
+    check(main and build and swell, "the first low segment started")
+    -- every stem plays under the track's head room (the highest stem gain: riser layer +1.5 dB plus a +2 dB playlist),
+    -- so no voice passes 1.0; the head room goes on the music group (checked at the end)
+    local H = music.head_room(load_manifest("DevilHunterWilds/music/nero/manifest.json"))
+    near(H, 3.5, 1e-9, "Nero head room 3.5 dB")
+    local function db(x) return 10 ^ ((x - H) / 20) end
+    near(main.vol, db(1.0 - 3.0), 1e-4, "main at p 3.5: switch +1 dB, playlist -3 dB, curve 1.0")
+    near(build.vol, 0.0, 1e-9, "build loop silent below 4.23")
+    near(swell.vol, 0.0, 1e-9, "swell silent below 3.76")
+    local riser = handles_of(env, "audio/636976620_0.flac")[1]
+    near(riser.vol, db(1.5 - 15.0) * (0.50912 * (3.5 - 3.48846) / (4.10571 - 3.48846)), 1e-4, "riser at p 3.5: playlist curve just off zero")
+    near(riser.fade, 2.0, 1e-9, "riser fades in over 2 s")
+    env.events[#env.events + 1] = { 1.5, nil, 4, 0.6 }
+    run_until(env, 2.0)
+    near(main.vol, db(1.0 - 3.0) * 0.31623, 1e-4, "main at p 4.6 (curve 0.31623)")
+    near(build.vol, db(1.0 - 3.0 - 3.0), 1e-4, "build loop fully in at 4.6")
+    near(swell.vol, db(1.0 - 3.0 - 2.0) * (0.00699 * (1 - (4.6 - 4.51538) / (7 - 4.51538))), 1e-4, "swell nearly gone at 4.6")
+    near(riser.vol, db(1.5 - 15.0) * (0.87989 + 0.12011 * (4.6 - 4.50962) / (4.8 - 4.50962)), 1e-4, "riser at p 4.6")
+    env.api.vol_calls = 0
+    run_until(env, 2.5)
+    eq(env.api.vol_calls, 0, "no volume calls while p does not move")
+    near(env.api.group, 0.7 * 10 ^ (H / 20), 1e-9, "the music group: volume setting (70%) x head room")
+end)
+
+case("makeup gain: mix_gain_db goes on the music group (clamped 0..24 dB); stems never pass 1.0", function()
+    local function run_with(gain)
+        local m = deep_copy(load_manifest("DevilHunterWilds/music/nero/manifest.json"))
+        m.mix_gain_db = gain
+        local env = new_env({ load_json = function(rel) if rel:find("nero", 1, true) then return m end return load_manifest(rel) end })
+        env.events = { { 0.0, "combat", 3, 0.5 } }
+        run_until(env, 1.0)
+        local main = handles_of(env, "audio/545517580_1.flac")[1]
+        local riser = handles_of(env, "audio/636976620_0.flac")[1]
+        local top = 0
+        for _, hs in pairs(env.api.handles or {}) do if type(hs) == "table" and (hs.vol or 0) > top then top = hs.vol end end
+        return main.vol, riser.vol, env.api.group, top
+    end
+    local m0, r0, g0 = run_with(nil)
+    local m9, r9, g9, top9 = run_with(9.0)
+    near(m9, m0, 1e-9, "the main stem's own volume doesn't carry the gain")
+    near(r9, r0, 1e-9, "nor the riser's")
+    near(g9 / g0, db(9.0), 1e-6, "+9 dB on the music group")
+    check(top9 <= 1.0 + 1e-9, "no voice above 1.0: " .. tostring(top9))
+    local _, _, gbig = run_with(60.0)
+    near(gbig / g0, db(24.0), 1e-6, "clamped at 24 dB")
+    local _, _, gneg = run_with(-10)
+    near(gneg, g0, 1e-9, "never below 0 dB")
+    local _, _, gbad = run_with("loud")
+    near(gbad, g0, 1e-9, "junk = 0")
+    near(music.group_gain(200, { gain_db = 6, head_db = 0 }), 2 * db(6), 1e-9, "volume 200 x makeup")
+    near(music.group_gain(100, nil), 1.0, 1e-9, "no track: the volume alone")
+end)
+
+case("riser rules (DMC5, live): on through A, off at the next bar in S, stays off through a drop, back at the first low segment", function()
+    local sw = filter(fight.trace, "switch", "riser")
+    eq(#sw, 4, "on at 8, off at 78.5, on again, off at 151")
+    near(sw[3].sync, 144.5, 0.02, "back on only at the first low segment (141.5 cue + 3 s transition), not at the 118 s hit")
+    eq(sw[3].mode, "Immediate", "immediately"); near(sw[4].sync, 150.5, 0.02, "off again at the bar after S at 150")
+    for h = 1, fight.api.nh do
+        local hd = fight.api.handles[h]
+        if hd.name:find("audio/636976620_", 1, true) then
+            check(not (hd.t > 79 and hd.t < 144), "no riser voice scheduled while latched off: " .. hd.t)
+        end
+    end
+    local riser_second = {}
+    for _, e in ipairs(filter(fight.trace, "seg", "riser")) do if e.entry > 100 and e.entry < 150 then riser_second[#riser_second + 1] = e end end
+    near(riser_second[1].entry, 144.5, 0.02, "first riser segment of the second spell at 144.5")
+    -- a drop that never reaches the low playlist's first segment keeps it off: SS -> B and back to S within the wait
+    local env = new_env({ lead = 0 })
+    env.events = { { 0.0, "combat", 5, 0.0 }, { 40.0, nil, 3, 0.0 }, { 44.0, nil, 6, 0.0 } }
+    run_until(env, 60.0)
+    local rs = filter(env.trace, "switch", "riser")
+    eq(#rs, 0, "riser never came on: it was latched off from the start in S, and the low playlist never played")
+end)
+
+case("riser re-arm per theme: Subhuman (curve_only) comes back as soon as the rank is below S, no marker wait", function()
+    local env = new_env({ lead = 0, theme = "dante" })
+    env.events = { { 0.0, "combat", 3, 0.0 }, { 20.0, nil, 5, 0.0 }, { 60.0, nil, 3, 0.0 } }
+    run_until(env, 80.0)
+    eq(env.P.T and env.P.T.id or "dante", "dante", "Subhuman played")
+    local rs = filter(env.trace, "switch", "riser")
+    eq(#rs, 3, "on, off at S, on again")
+    near(rs[2].sync > 20 and rs[2].sync or 0, rs[2].sync, 0, "off after S")
+    check(rs[2].sync >= 20 and rs[2].sync < 30, "off at the next bar after S at 20: " .. rs[2].sync)
+    eq(rs[3].mode, "Immediate", "back on at once"); near(rs[3].sync, 60.0, 0.03, "at the drop (60 s), not at the first low segment")
+    local music_sw = filter(env.trace, "switch", "music")
+    check(music_sw[#music_sw].sync > 60.5, "the music itself still waits for its phrase end (" .. music_sw[#music_sw].sync .. ")")
+    -- the same drop on Devil Trigger waits for the low playlist
+    local env2 = new_env({ lead = 0, theme = "nero" })
+    env2.events = env.events
+    run_until(env2, 80.0)
+    local r2 = filter(env2.trace, "switch", "riser")
+    check(#r2 == 2 or r2[3].sync > 62, "Devil Trigger: riser not back at the drop")
+    eq(music.RISER_REARM.dante, "curve_only"); eq(music.RISER_REARM.nero, "marker")
+end)
+
+case("Silver Bullet (vm, boss mode): rank still switches low / high, p stays 0 (no build / swell), riser never on", function()
+    local env = new_env({ lead = 0, theme = "vm" })
+    env.events = { { 0.0, "combat", 4, 0.9 }, { 40.0, nil, 6, 0.5 }, { 80.0, nil, 2, 0.0 } }
+    run_until(env, 20.0)
+    eq(env.P.p, 0.0, "p fixed at 0 although the rank is A")
+    for h = 1, env.api.nh do
+        local hd = env.api.handles[h]
+        check(not hd.name:find("riser", 1, true), "no riser stem")
+    end
+    eq(#filter(env.trace, "seg", "riser"), 0, "riser never set up")
+    run_until(env, 120.0)
+    local hi, lo = false, false
+    local first = env.P.T.combat_key
+    for _, e in ipairs(filter(env.trace, "switch", "music")) do
+        if e.from and e.to == first[7] and e.sync > 40 then hi = true end
+        if e.from == first[7] and e.to == first[3] then lo = true end
+    end
+    check(hi, "S+ switched to the high playlist"); check(lo, "the drop switched back to the low playlist")
+    eq(env.P.p, 0.0, "p still 0"); eq(#filter(env.trace, "seg", "riser"), 0, "no riser segment, whole fight")
+    eq(music.THEME_MODE.vm, "boss")
+end)
+
+case("RTPC value: rank + fill below S, rank + fill / 3 for S, SS and SSS (one 3000-point scale)", function()
+    local env = new_env()
+    env.events = { { 0.0, "combat", 4, 0.5 } }
+    run_until(env, 0.5); near(env.P.p, 4.5, 1e-9, "A half full")
+    env.rank, env.gauge = 5, 0.6; run_until(env, 1.0); near(env.P.p, 5.2, 1e-9, "S at 0.6")
+    env.rank, env.gauge = 6, 0.3; run_until(env, 1.5); near(env.P.p, 6.1, 1e-9, "SS at 0.3")
+    env.rank, env.gauge = 7, 1.0; run_until(env, 2.0); near(env.P.p, 7 + 1 / 3, 1e-9, "SSS full = 7.333")
+    env.rank, env.gauge = 1, 1.0; run_until(env, 2.5); near(env.P.p, 2.0, 1e-9, "D full = 2")
+end)
+
+case("riser setting off: no riser layer sound at all; rank 0 in combat: riser muted", function()
+    local env = new_env()
+    env.P.riser_on = false
+    env.events = { { 0.0, "combat", 3, 0.5 } }
+    run_until(env, 3.0)
+    eq(#handles_of(env, "audio/636976620_"), 0, "no riser stems with the setting off")
+    local env2 = new_env()
+    env2.events = { { 0.0, "combat", 0, 0.5 } }
+    run_until(env2, 3.0)
+    eq(#handles_of(env2, "audio/636976620_"), 0, "no riser without a rank")
+end)
+
+-- ------------------------------------------------------------------ straight tracks
+
+case("straight (Bury the Light): intro once, loop forever chained exit -> entry, no riser / RTPC, 5.3 s fade out, restart without fade", function()
+    local env = new_env({ theme = "vergil" })
+    env.events = { { 0.0, "combat", 5, 0.5 }, { 130.0, "outro", 5, 0.5 } }
+    run_until(env, 125.0)
+    eq(env.P.T.straight, true, "straight")
+    local segs = filter(env.trace, "seg", "music")
+    eq(segs[1].seg, "92089441", "intro first"); eq(segs[2].seg, "14583906", "then the loop"); eq(segs[3].seg, "14583906", "then the loop again")
+    local intro_dur, intro_exit = 10.397573899, 10.397573899
+    near(segs[2].entry, segs[1].start + intro_exit, 1e-3, "loop entry = intro exit")
+    near(segs[3].entry, segs[2].entry + 102.376112240477, 1e-3, "loop again after its own length")
+    local ih = handles_of(env, "audio/92089441_")[1]
+    near(ih.off, 0.78, 0.01, "the intro's 0.8 s lead-in (before its entry cue) is skipped, not played late")
+    eq(#filter(env.trace, "seg", "riser"), 0, "no riser layer"); eq(env.api.vol_calls, 0, "no RTPC volume calls")
+    eq(ih.fade, nil, "no fade-in at the start")
+    run_until(env, 130.0)
+    local sw
+    for _, e in ipairs(filter(env.trace, "switch", "music")) do if e.sync > 129 then sw = e end end
+    check(sw, "outro switch"); near(sw.fade, 5.3, 1e-9, "5.3 s fade")
+    local stopped = 0
+    for h = 1, env.api.nh do
+        local hd = env.api.handles[h]
+        if hd.stop and hd.stop_fade == 5.3 then stopped = stopped + 1; near(hd.stop, sw.sync + 5.3, 0.01, "fade ends 5.3 s after the sync point") end
+    end
+    check(stopped >= 1, "voices stopped with the fade")
+    run_until(env, 138.0)
+    eq(env.P.state, "off", "off after the fade"); eq(env.P.nstreams, 0, "streams released")
+    -- re-engage: restarts at the intro's entry, no fade
+    music.set_battle(env.P, "pre")
+    run_until(env, 140.0)
+    local again = handles_of(env, "audio/92089441_")
+    eq(#again, 2, "intro played again"); eq(again[2].fade, nil, "no fade on restart"); near(again[2].off, 0.78, 0.01, "from its entry")
+    eq(env.api.bad_play, 0, "no play_at without a stream")
+end)
+
+case("a 100 s straight stream is streamed: one load for the whole loop, never decoded whole; later loop instances share it", function()
+    local env = new_env({ theme = "vergil" })
+    env.events = { { 0.0, "combat", 0, 0.0 } }
+    run_until(env, 215.0)
+    local name = "dhw_music/vergil/audio/14583906_0.flac"
+    local nl = env.api.load_log[name] and #env.api.load_log[name] or 0
+    eq(nl, 1, "the loop file loaded once while it keeps playing")
+    local plays = handles_of(env, "audio/14583906_")
+    check(#plays >= 2, "second pass scheduled: " .. #plays)
+    near(plays[2].t - plays[1].t, 102.376112240477, 1e-3, "back to back on the audio clock")
+end)
+
+-- ------------------------------------------------------------------ manifests with .ogg files
+
+case("an .ogg manifest (compressed copy): file names are taken from the manifest, nothing assumes .flac", function()
+    local m = deep_copy(load_manifest("DevilHunterWilds/music/nero/manifest.json"))
+    local n = 0
+    for _, node in pairs(m.nodes) do
+        for _, st in ipairs(node.stems or {}) do
+            if st.file then st.file = st.file:gsub("%.flac$", ".ogg"); n = n + 1 end
+        end
+    end
+    check(n > 20, "rewrote " .. n .. " stems")
+    local env = new_env({ load_json = function(rel) if rel:find("nero", 1, true) then return m end return load_manifest(rel) end })
+    env.P.theme = "nero"
+    env.events = { { 0.0, "combat", 4, 0.3 }, { 40.0, "outro", 4, 0.3 } }
+    run_until(env, 60.0)
+    check(env.api.nh > 6, "played")
+    for name, ll in pairs(env.api.load_log) do
+        check(name:find("%.ogg$"), "stream name keeps .ogg: " .. name)
+        check(ll[1][2]:find("^reframework/data/DevilHunterWilds/music/nero/audio/%d+_%d%.ogg$"), "path as the manifest says: " .. ll[1][2])
+    end
+    for h = 1, env.api.nh do check(env.api.handles[h].name:find("%.ogg$"), "played an .ogg stream") end
+    eq(env.api.bad_play, 0, "all played streams were loaded")
+end)
+
+-- ------------------------------------------------------------------ stopping
+
+case("plugin 1.2.0 rules: no hard stops (every audible stop fades), RTPC only through set_voice_volume, stop_at never needs a fader to exist", function()
+    local env = new_env({ lead = 0 })
+    env.events = { { 0.0, "combat", 4, 0.5 }, { 40.0, nil, 6, 0.0 } }
+    run_until(env, 90.0)
+    music.stop_all(env.P, 0.0)
+    run_until(env, 92.0)
+    eq(env.api.hard_stops or 0, 0, "every stop_at carried a fade (switches, drops, stop_all with 0 s)")
+    for h = 1, env.api.nh do
+        local hd = env.api.handles[h]
+        if hd.stop_fade then check(hd.stop_fade >= 0, "fade is never negative") end
+    end
+end)
+
+case("disable / script reset: stop_all fades out and releases everything; shutdown unloads at once", function()
+    local env = new_env()
+    env.events = { { 0.0, "combat", 4, 0.5 } }
+    run_until(env, 30.0)
+    check(env.P.nstreams > 0, "something is loaded")
+    local live = {}
+    for _, inst in ipairs(env.P.music.queue) do for _, sr in ipairs(inst.stems) do if sr.handle then live[sr.handle] = true end end end
+    for _, inst in ipairs(env.P.riser.queue) do for _, sr in ipairs(inst.stems) do if sr.handle then live[sr.handle] = true end end end
+    check(next(live) ~= nil, "voices are live")
+    music.stop_all(env.P, 0.5)
+    local cut_by = env.now + 0.5 + 1e-6
+    for h = 1, env.api.nh do
+        local hd = env.api.handles[h]
+        if live[h] then check(hd.stop ~= nil, "live voice has a stop: " .. hd.name) end
+        if hd.stop then check(hd.stop <= cut_by, "stop within the fade: " .. hd.stop) end
+    end
+    eq(env.P.state, "off", "state off")
+    run_until(env, 32.0)
+    eq(env.P.T, nil, "released after the fade"); eq(env.P.nstreams, 0, "no streams"); eq(next(env.api.loaded), nil, "all unloaded")
+    eq(music.busy(env.P), false, "idle")
+    local calls = env.api.nh
+    run_until(env, 40.0)
+    eq(env.api.nh, calls, "nothing more scheduled")
+    -- shutdown (script reset)
+    local env2 = new_env()
+    env2.events = { { 0.0, "combat", 4, 0.5 } }
+    run_until(env2, 20.0)
+    music.shutdown(env2.P)
+    eq(next(env2.api.loaded), nil, "shutdown unloaded every stream"); eq(env2.P.T, nil, "no track"); eq(music.busy(env2.P), false, "idle")
+    -- quest end / cart: the track's silence rule (1.5 s)
+    local env3 = new_env()
+    env3.events = { { 0.0, "combat", 4, 0.5 } }
+    run_until(env3, 20.0)
+    music.end_battle(env3.P)
+    run_until(env3, 20.5)
+    local sw = filter(env3.trace, "switch", "music")
+    eq(sw[#sw].to, env3.P.T.silence_key, "switched to the silence node")
+    near(sw[#sw].fade, 1.5, 1e-9, "1.5 s fade")
+    run_until(env3, 32.0)
+    eq(env3.P.T, nil, "released")
+end)
+
+case("Music test: Play = pre-combat, full combat after 4 s, Stop = outro", function()
+    local env = new_env()
+    env.P.theme = "nero"
+    env.rank, env.gauge = 2, 0.0
+    music.test_start(env.P)
+    run_until(env, 3.0)
+    eq(env.P.state, "pre", "pre-combat first")
+    run_until(env, 4.2)
+    eq(env.P.state, "combat", "full combat after 4 s")
+    music.test_stop(env.P)
+    run_until(env, 6.0)
+    eq(env.P.state, "outro", "outro after Stop"); eq(env.P.test, nil, "test over")
+end)
+
+-- ------------------------------------------------------------------ allocation
+
+case("no allocation in steady frames: 3000 straight frames and 290 dynamic frames with the gauge moving", function()
+    local env = new_env({ theme = "vergil" })
+    env.events = { { 0.0, "combat", 0, 0.0 } }
+    run_until(env, 15.0)
+    collectgarbage("collect"); collectgarbage("stop")
+    local before = collectgarbage("count")
+    run_until(env, 15.0 + 3000 / 60)
+    local grown = collectgarbage("count") - before
+    collectgarbage("restart")
+    check(grown < 1.0, ("3000 steady straight frames allocated %.2f KB"):format(grown))
+    print(("        (3000 straight frames: %.3f KB)"):format(grown))
+    local env2 = new_env()
+    env2.P.theme = "nero"
+    env2.P.riser_on = false   -- keeps the quiet stretch free of riser loads
+    env2.events = { { 0.0, "combat", 3, 0.0 } }
+    run_until(env2, 27.0)
+    local g = 0.0
+    local sweep = function(e) g = g + 0.0008; e.gauge = g; e.rank = 4 end
+    run_until(env2, 34.0, sweep)   -- warm-up: the first RTPC updates (the Lua stack grows once); segments load at 31.05, play at 33.55
+    local calls0 = env2.api.vol_calls
+    collectgarbage("collect"); collectgarbage("stop")
+    before = collectgarbage("count")
+    run_until(env2, 38.8, sweep)   -- quiet stretch of the low playlist: nothing is created, loaded or released until 39.3
+    grown = collectgarbage("count") - before
+    collectgarbage("restart")
+    check(env2.api.vol_calls > calls0, "the gauge moved volumes")
+    check(grown < 1.0, ("290 dynamic frames allocated %.2f KB"):format(grown))
+    print(("        (290 dynamic frames with RTPC updates: %.3f KB)"):format(grown))
+end)
+
+print(("music_test: %d cases ok"):format(cases))

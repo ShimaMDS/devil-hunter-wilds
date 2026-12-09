@@ -1,4 +1,4 @@
--- Devil Hunter - Wilds: B4 music player. Plays DMC5's battle themes (extracted by tools\music\extract_dmc5_music.py into
+-- Devil Hunter - Wilds: B4 music player. Plays DMC5's battle themes (extracted by the DHW Music Extractor into
 -- data\DevilHunterWilds\music\<id>\manifest.json + audio files) the way DMC5 does: segments chained exit cue -> entry
 -- cue, two switch layers (the music and the "riser"), rank-driven switching at Wwise's sync points, RTPC volumes from the
 -- manifest's curves. All audio goes through DevilHunterWildsAudio.dll 1.2.0 (the dhw_audio table): sample-accurate

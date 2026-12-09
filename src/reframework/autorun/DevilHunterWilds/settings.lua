@@ -188,7 +188,7 @@ function M.draw_music(S, mu)
     end
     tip("Which track plays. Random picks one from the ticked list at each fight and keeps it until the fight ends.")
     if mu.known and #list < mu.known then
-        imgui.text(string.format("%d of %d tracks found: more tracks: run the extractor (tools\\music\\extract_dmc5_music.py).", #list, mu.known))
+        imgui.text(string.format("%d of %d tracks found: more tracks: run the DHW Music Extractor.", #list, mu.known))
     end
     if #list > 0 and imgui.tree_node("Random pool") then
         local pool = S.v.music_random_pool

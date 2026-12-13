@@ -249,14 +249,15 @@ function M.upgrade(s, move)
 end
 
 -- a further hit of the same move instance (multi-hit): hit_extra style (half, rounded down, if the instance itself was
--- a repeat); no meters, no move timer. Counts as a hit for the decay grace.
+-- a repeat, unless score.lua's per-weapon MULTI keeps a repeat's extras whole: move.extra_repeat_mult >= 1); no meters,
+-- no move timer. Counts as a hit for the decay grace.
 function M.extra_hit(s, move)
     local tune = s.tune
     local before, sb = rank_of(s.style, tune), s.style
     local pts = tune.hit_extra
-    if s.last_repeat then pts = pts // 2 end
+    if s.last_repeat and not (move and move.extra_repeat_mult and move.extra_repeat_mult >= 1) then pts = pts // 2 end
     if pts > 0 then add_style(s, pts) end
-    s.grace_left = tune_grace(s)
+    if not (move and move.no_grace) then s.grace_left = tune_grace(s) end  -- companion hits: no grace
     s.linger = tune.hud_linger_s
     note_rank(s, before, sb, "hit")
 end

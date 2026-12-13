@@ -110,22 +110,225 @@ case("score: multi-hits call core.extra_hit for every further hit, capped per in
     eq(c.extras, score.EXTRA_CAP + 1, "a new instance has its own cap")
     eq(c.extra_scale, nil, "melee extras at full scale")
     local before = #c.calls
-    score.hit(sc, rec({ weapon = 13, attack = 7, mv = 5 }), 2.0)   -- a ranged shot: one burst, pellets join it
-    score.hit(sc, rec({ weapon = 13, attack = 7, mv = 5 }), 2.05)
+    local B = { weapon = 11, attack = 7, mv = 5, shell = true, shell_name = "Wp11Shell_Normal" }
+    local cap = score.MULTI.Bow.cap
+    score.hit(sc, rec(B), 2.0)   -- a ranged shot: one burst, arrows join it
+    score.hit(sc, rec(B), 2.05)
     eq(#c.calls, before + 1, "the shot scores once")
-    eq(c.extras, score.EXTRA_CAP + 2, "a further pellet is an extra")
-    eq(c.extra_scale, score.RANGED_EXTRA_SCALE, "at the ranged scale")
-    eq(c.extra_key, "LBG:7", "under the shot's key")
-    for i = 1, 10 do score.hit(sc, rec({ weapon = 13, attack = 7, mv = 5 }), 2.05 + i * 0.01) end
-    eq(c.extras, score.EXTRA_CAP + 1 + score.RANGED_EXTRA_CAP, "capped per shot")
-    score.hit(sc, rec({ weapon = 13, attack = 7, mv = 5 }), 3.0)     -- a new shot: new burst, own cap
-    score.hit(sc, rec({ weapon = 13, attack = 7, mv = 5 }), 3.05)
-    eq(c.extras, score.EXTRA_CAP + 2 + score.RANGED_EXTRA_CAP, "a new shot has its own cap")
+    eq(c.extras, score.EXTRA_CAP + 2, "a further arrow is an extra")
+    eq(c.extra_scale, score.RANGED_EXTRA_SCALE * score.POINTS_SCALE.Bow, "at the ranged scale x the Bow's points scale")
+    eq(c.extra_key, "Bow:Wp11Shell_Normal", "under the arrow type's key")
+    for i = 1, 20 do score.hit(sc, rec(B), 2.05 + i * 0.005) end
+    eq(c.extras, score.EXTRA_CAP + 1 + cap, "capped per shot (the Bow's MULTI cap)")
+    score.hit(sc, rec(B), 3.0)     -- a new shot: new burst, own cap
+    score.hit(sc, rec(B), 3.05)
+    eq(c.extras, score.EXTRA_CAP + 2 + cap, "a new shot has its own cap")
     local plain = fake_core()   -- a core without extra_hit is fine
     local sc2 = new_sc(plain)
     score.action_changed(sc2, 1, "Wp03Action.cSlash1", 0.0)
     score.hit(sc2, rec({ mv = 5 }), 0.1); score.hit(sc2, rec({ mv = 5 }), 0.2)
     eq(#plain.calls, 1, "no extra calls without extra_hit")
+end)
+
+case("score: per-weapon MULTI sets the extra cap and marks extras to keep their points on a repeat; LS / GS unchanged", function()
+    local c = fake_core()
+    c.extras, c.reps = 0, {}
+    c.extra_hit = function(s, m) c.extras = c.extras + 1; c.reps[#c.reps + 1] = m.extra_repeat_mult or false end
+    local sc = new_sc(c)
+    local DB = { weapon = 2, action = 1, action_name = "Wp02Action.cRanbu1" }
+    score.action_changed(sc, 1, "Wp02Action.cRanbu1", 0.0)
+    for i = 0, 15 do score.hit(sc, rec({ weapon = 2, action = 1, action_name = DB.action_name, mv = 10 }), 0.1 + i * 0.05) end
+    eq(c.extras, score.MULTI.DB.cap, "DB capped at its own cap")
+    eq(c.reps[1], score.MULTI.DB.rep, "DB extras carry the weapon's repeat rule")
+    eq(c.calls[1][2], "DB:Wp02Action.cRanbu1", "DB key")
+    local LS = new_sc(c)
+    c.extras, c.reps = 0, {}
+    score.action_changed(LS, 1, "Wp03Action.cSlash1", 0.0)
+    for i = 0, 15 do score.hit(LS, rec({ mv = 5 }), 0.1 + i * 0.05) end
+    eq(c.extras, score.EXTRA_CAP, "LS keeps EXTRA_CAP"); eq(c.reps[1], false, "LS: the core's repeat rule")
+    c.extras, c.reps = 0, {}
+    for i = 0, 15 do score.hit(LS, rec({ weapon = 13, attack = 3, mv = 5 }), 5.0 + i * 0.01) end
+    eq(c.extras, score.MULTI.LBG.cap, "LBG: own cap per shot"); eq(c.reps[1], score.MULTI.LBG.rep, "LBG repeat rule")
+    eq(score.MULTI.LS, nil, "LS not listed"); eq(score.MULTI.GS, nil, "GS not listed")
+end)
+
+case("score: HH performances are heavy from their first hit; basic swings and cMove are not", function()
+    local c = fake_core()
+    local sc = new_sc(c)
+    local function first(id, name, mv)
+        score.action_changed(sc, id, name, id * 1.0)
+        score.hit(sc, rec({ weapon = 5, action = id, action_name = name, mv = mv }), id * 1.0 + 0.1)
+        return c.calls[#c.calls][3]
+    end
+    eq(first(1, "Wp05Action.cMStart1", 10), true, "performance start")
+    eq(first(2, "Wp05Action.cMMove", 10), true, "melody")
+    eq(first(3, "Wp05Action.cNewAddMStartAttack00_01", 10), true, "Encore")
+    eq(first(4, "Wp05Action.cFastPlaying", 10), true, "quick performance")
+    eq(first(5, "Wp05Action.cFrontAttack", 32), false, "Forward Smash: light")
+    eq(first(6, "Wp05Action.cMove", 10), false, "cMove is not a performance")
+end)
+
+case("score: Gunlance Wyvern's Fire, Wyrmstake, Burst Fire are heavy from their first hit; pokes and shells are not", function()
+    local c = fake_core()
+    local sc = new_sc(c)
+    local function first(id, name, mv)
+        score.action_changed(sc, id, name, id * 1.0)
+        score.hit(sc, rec({ weapon = 7, action = id, action_name = name, mv = mv }), id * 1.0 + 0.1)
+        return c.calls[#c.calls][3]
+    end
+    eq(first(1, "Wp07Action.cRyuugekiShoot", 67), true, "Wyvern's Fire")
+    eq(first(2, "Wp07Action.cAimDrillMove", 9), true, "Wyrmstake tick")
+    eq(first(3, "Wp07Action.cBulletFireReload", 8), true, "Full Blast")
+    eq(first(4, "Wp07Action.cStab1", 32), false, "Lateral Thrust: light")
+    eq(first(5, "Wp07Action.cShoot", 25), false, "normal shell: light")
+end)
+
+case("score: named light moves (SA sword Rising Slash) stay light whatever their MV and are never upgraded", function()
+    local c = fake_core()
+    local sc = new_sc(c)
+    score.action_changed(sc, 1, "Wp08Action.cSwordUSlashRight", 0.0)
+    score.hit(sc, rec({ weapon = 8, action = 1, action_name = "Wp08Action.cSwordUSlashRight", mv = 70 }), 0.1)
+    score.hit(sc, rec({ weapon = 8, action = 1, action_name = "Wp08Action.cSwordUSlashRight", mv = 14, shell = true }), 0.3)
+    eq(c.calls[1][3], false, "70 MV but light"); eq(#c.calls, 1, "no upgrade at 84")
+    score.action_changed(sc, 2, "Wp08Action.cSwordVSlashNoMove", 1.0)
+    score.hit(sc, rec({ weapon = 8, action = 2, action_name = "Wp08Action.cSwordVSlashNoMove", mv = 70 }), 1.1)
+    eq(c.calls[2][3], true, "other sword moves keep the MV rule")
+end)
+
+case("score: CB sword Round Slash is a named light; CB axe moves keep the MV rule", function()
+    local c = fake_core()
+    local sc = new_sc(c)
+    score.action_changed(sc, 1, "Wp09Action.cSwordRoundSlash", 0.0)
+    score.hit(sc, rec({ weapon = 9, action = 1, action_name = "Wp09Action.cSwordRoundSlash", mv = 98 }), 0.1)
+    eq(c.calls[1][3], false, "98 MV boosted Round Slash: light"); eq(#c.calls, 1, "no upgrade")
+    score.action_changed(sc, 2, "Wp09Action.cAxeDischargeSlash", 1.0)
+    score.hit(sc, rec({ weapon = 9, action = 2, action_name = "Wp09Action.cAxeDischargeSlash", mv = 166 }), 1.1)
+    eq(c.calls[2][3], true, "AED: heavy")
+end)
+
+case("score: CB charge level (own / previous action) and red phial gauge scale the instance", function()
+    local c = fake_core()
+    c.ps = {}
+    local hit0 = c.hit
+    c.hit = function(s, m) c.ps[#c.ps + 1] = m.points_scale or 1.0; hit0(s, m) end
+    local sc = new_sc(c)
+    local function at(id, name, t, mv, gauge, attack)
+        score.action_changed(sc, id, name, t)
+        score.hit(sc, rec({ weapon = 9, action = id, action_name = name, mv = mv, gauge = gauge, attack = attack or 1 }), t + 0.1)
+    end
+    at(1, "Wp09Action.cSwordDoubleSlash", 0.0, 33, 1)           -- full Charged Double Slash, yellow gauge
+    at(2, "Wp09Action.cSwordDoubleSlashFail", 1.0, 30, 0)       -- early release
+    score.action_changed(sc, 3, "Wp09Action.cSwordEnergyCharge", 2.0)
+    score.action_changed(sc, 4, "Wp09Action.cSwordEnergySlashCharge", 2.8)
+    at(5, "Wp09Action.cSwordSlash2", 2.9, 36, 2)                -- full boost charge, red gauge
+    score.action_changed(sc, 6, "Wp09Action.cSwordEnergyCharge", 4.0)
+    at(7, "Wp09Action.cSwordSlash2", 4.8, 36, 1)                -- early boost release
+    at(8, "Wp09Action.cSwordSlash1", 6.0, 20, 3)                -- plain slash, overcharged
+    at(9, "Wp09Action.cAxeDischargeSlash", 7.0, 150, 3)         -- axe: the gauge doesn't count
+    at(10, "Wp09Action.cSwordSlash1", 8.0, 20, -1)              -- no gauge read
+    local want = { 1.25, 0.75, 1.25 * 1.15, 0.75, 1.15, 1.0, 1.0 }
+    for i = 1, #want do eq(string.format("%.4f", c.ps[i]), string.format("%.4f", want[i]), "scale " .. i) end
+end)
+
+case("score: damaging kinsect hits (IG, MV 0 shells) are small no-grace extras, one per gap; others nothing", function()
+    local c = fake_core()
+    c.ex = {}
+    c.extra_hit = function(s, m) c.ex[#c.ex + 1] = { key = m.key, scale = m.points_scale, ng = m.no_grace } end
+    local sc = new_sc(c)
+    local k = { weapon = 10, action = 1, action_name = "Wp10Action.cMove", attack = 5, shell = true, mv = 0, damage = 5 }
+    score.hit(sc, rec(k), 1.0)
+    eq(#c.ex, 1, "a damaging kinsect hit is an extra"); eq(#c.calls, 0, "not a move")
+    eq(c.ex[1].key, "IG:companion", "companion key"); eq(c.ex[1].scale, score.COMPANION.IG.scale, "small")
+    eq(c.ex[1].ng, true, "no drain grace")
+    score.hit(sc, rec(k), 1.2)
+    eq(#c.ex, 1, "inside the gap: nothing")
+    score.hit(sc, rec(k), 1.0 + score.COMPANION.IG.gap)
+    eq(#c.ex, 2, "after the gap: again")
+    k.damage = 0
+    score.hit(sc, rec(k), 5.0)
+    eq(#c.ex, 2, "marking / extract hit (0 damage): nothing")
+    score.hit(sc, rec({ weapon = 7, shell = true, mv = 0, damage = 5 }), 9.0)
+    eq(#c.ex, 2, "another weapon's MV 0 shell: nothing")
+    eq(sc.move.no_grace, nil, "flag cleared")
+end)
+
+case("score: bowgun shots are keyed by ammo + attack (same attack id, different ammo = different moves); Bow by attack", function()
+    local c = fake_core()
+    local sc = new_sc(c)
+    score.hit(sc, rec({ weapon = 12, attack = 0, shell = true, shell_name = "WpGunShell_Normal", mv = 20 }), 1.0)
+    score.hit(sc, rec({ weapon = 12, attack = 0, shell = true, shell_name = "WpGunShell_ShotGun", mv = 20 }), 1.05)
+    eq(#c.calls, 2, "other ammo within the burst time: a new shot, not a pellet of the first")
+    eq(c.calls[1][2], "HBG:WpGunShell_Normal:0", "Normal key"); eq(c.calls[2][2], "HBG:WpGunShell_ShotGun:0", "Spread key")
+    score.hit(sc, rec({ weapon = 11, attack = 2, shell = true, shell_name = "Wp11Shell_Normal", mv = 60 }), 2.0)
+    eq(c.calls[3][2], "Bow:Wp11Shell_Normal", "Bow: the arrow type alone (charge level = attack id is not a move)")
+    eq(c.calls[3][3], false, "a charged shot stays light whatever its MV")
+    score.hit(sc, rec({ weapon = 11, attack = 0, shell = true, shell_name = "Wp11Shell_GoshaRapid", mv = 20 }), 3.0)
+    eq(c.calls[4][3], true, "Power Volley is a heavy shot type")
+    score.hit(sc, rec({ weapon = 11, attack = 0, shell = true, shell_name = "Wp11Shell_MultiLockonDerivation", mv = 5 }), 4.0)
+    eq(c.calls[5][3], true, "Hail Storm family: heavy")
+end)
+
+case("score: Bow charge level (attack id) scales a charged shot; levels are one move (repeat rule applies)", function()
+    local c = fake_core()
+    c.hit = function(s, m) c.calls[#c.calls + 1] = { "hit", m.key, m.heavy, m.points_scale } end
+    local sc = new_sc(c)
+    local bow, ls = score.POINTS_SCALE.Bow, score.SHOT_TYPES.Bow.level_scale
+    local function shot(id, name, t)
+        score.hit(sc, rec({ weapon = 11, attack = id, shell = true, shell_name = name, mv = 12 }), t)
+        return c.calls[#c.calls]
+    end
+    local a = shot(0, "Wp11Shell_Normal", 1.0)
+    local b = shot(2, "Wp11Shell_Normal", 2.0)
+    eq(a[2], b[2], "Lv1 and Lv3 share the move key")
+    eq(a[4], bow * ls[0], "Lv1 scale"); eq(b[4], bow * ls[2], "Lv3 scale")
+    check(b[4] > a[4], "Lv3 pays more than Lv1")
+    local v = shot(2, "Wp11Shell_GoshaRapid", 3.0)
+    eq(v[4], bow * ls[2], "Power Volley Lv3 scaled too")
+    local h = shot(2, "Wp11Shell_MultiLockon", 4.0)
+    eq(h[4], bow, "Hail Storm: no level scale (its id is not a charge level)")
+end)
+
+case("score: late shell ticks inside the window are extras for MULTI weapons (GL), silent for LS", function()
+    local function run(weapon, name)
+        local c = fake_core()
+        c.extras = 0
+        c.extra_hit = function(s, m) c.extras = c.extras + 1; c.key = m.key end
+        local sc = new_sc(c)
+        score.action_changed(sc, 1, name, 0.0)
+        for i = 0, 20 do   -- ticks every 0.15 s from 2.1 s on: past SHELL_JOIN_S, all shell hits of one attack
+            score.hit(sc, rec({ weapon = weapon, action = 1, action_name = name, attack = 22, shell = true, mv = 9 }),
+                2.1 + i * 0.15)
+        end
+        return c
+    end
+    local gl = run(7, "Wp07Action.cAimDrillMove")
+    eq(#gl.calls, 3, "GL: one shell event per second (2.1, 3.15, 4.2)")
+    eq(gl.extras, 18, "GL: every other tick is an extra")
+    eq(gl.key, "GL:shell:22", "under the shell's key")
+    local ls = run(3, "Wp03Action.cRenkiReleaseSlash")
+    eq(#ls.calls, 3, "LS: one shell event per second")
+    eq(ls.extras, 0, "LS: the rest stay silent (approved)")
+end)
+
+case("score: POINTS_SCALE buffs every call of a listed weapon (SnS), extras multiply it; others stay nil", function()
+    local c = fake_core()
+    local seen = {}
+    c.hit = function(s, m) seen[#seen + 1] = { "hit", m.points_scale } end
+    c.upgrade = function(s, m) seen[#seen + 1] = { "upgrade", m.points_scale } end
+    c.extra_hit = function(s, m) seen[#seen + 1] = { "extra", m.points_scale } end
+    local sc = new_sc(c)
+    local sns = score.POINTS_SCALE.SnS
+    score.action_changed(sc, 1, "Wp01Action.cSlash1", 0.0)
+    score.hit(sc, rec({ weapon = 1, action = 1, action_name = "Wp01Action.cSlash1", mv = 30 }), 0.1)
+    score.hit(sc, rec({ weapon = 1, action = 1, action_name = "Wp01Action.cSlash1", mv = 35 }), 0.2)
+    eq(seen[1][1], "hit", "hit"); eq(seen[1][2], sns, "SnS hit scaled")
+    eq(seen[2][1], "upgrade", "upgrade at 65 >= 60"); eq(seen[2][2], sns, "upgrade scaled")
+    eq(seen[3][1], "extra", "extra"); eq(seen[3][2], sns, "extra scaled")
+    seen = {}
+    score.action_changed(sc, 2, "Wp03Action.cSlash1", 1.0)
+    score.hit(sc, rec({ action = 2, mv = 5 }), 1.1); score.hit(sc, rec({ action = 2, mv = 5 }), 1.2)
+    eq(seen[1][2], nil, "LS hit unscaled"); eq(seen[2][2], nil, "LS extra unscaled")
+    eq(score.POINTS_SCALE.LS, nil, "LS not listed"); eq(score.POINTS_SCALE.GS, nil, "GS")
 end)
 
 case("score: big single hits (>= 2x the heavy threshold) earn a bonus per threshold multiple, paid once, capped; MV sums don't", function()
@@ -239,10 +442,10 @@ case("score: ranged weapons score one event per shot burst", function()
     eq(c.calls[2][1], "upgrade", "burst sum 45 >= 40")
     shot(12, 10, 0.5)
     eq(#c.calls, 3, "after 0.25 s a new burst");
-    shot(11, 31, 1.0, 3)  -- bow threshold 30: heavy at once
-    eq(c.calls[4][3], true, "bow 31 >= 30")
-    shot(11, 5, 1.0, 4)
-    eq(c.calls[5][2], "Bow:4", "another attack id is a new burst")
+    score.hit(sc, rec({ weapon = 11, mv = 31, shell = true, attack = 3, shell_name = "Wp11Shell_Normal" }), 1.0)
+    eq(c.calls[4][3], false, "Bow: heavy by arrow type, not MV (charged shot 31 MV: light)")
+    score.hit(sc, rec({ weapon = 11, mv = 5, shell = true, attack = 4, shell_name = "Wp11Shell_Normal" }), 1.0)
+    eq(#c.calls, 5, "another attack id (charge level) is a new burst"); eq(c.calls[5][2], "Bow:Wp11Shell_Normal", "same key")
 end)
 
 case("score: Long Sword spirit moves give MP +1 / skill +1 on entering", function()
@@ -355,17 +558,32 @@ case("announcer: rank-up voices, drop lines per rank, one sound at a time, no re
     check(not announcer.on_event(a, { type = "rank_up", from = 0, to = 1 }), "D has no dante line")
     check(not announcer.on_event(a, { type = "rank_down", from = 3, to = 1, cause = "hit" }), "no drop line below S")
     check(not announcer.on_event(a, { type = "rank_down", from = 5, to = 3, cause = "decay" }), "decay is silent")
-    announcer.on_event(a, { type = "rank_down", from = 5, to = 3, cause = "hit" }); eq(a.last, "dante/drop_3.ogg", "S -> drop_3/4")
-    announcer.on_event(a, { type = "rank_down", from = 6, to = 4, cause = "hit" }); eq(a.last, "dante/drop_1.ogg", "SS -> drop_1/2")
-    announcer.on_event(a, { type = "rank_down", from = 7, to = 5, cause = "hit" }); eq(a.last, "dante/drop_5.ogg", "SSS -> drop_5/6")
+    -- DMC5 picks the drop line at random whatever the rank (live run 2026-12-13): any drop line at S, SS and SSS
+    for from = 5, 7 do
+        a.last = nil
+        announcer.on_event(a, { type = "rank_down", from = from, to = 3, cause = "hit" })
+        check(a.last and a.last:find("^dante/drop_%d"), "a Dante drop line at rank " .. from)
+    end
+    do   -- every line can come at every rank
+        local seen, r = {}, a.rand
+        local k = 0
+        a.rand = function(n) k = k % n + 1; return k end
+        for _ = 1, 12 do announcer.on_event(a, { type = "rank_down", from = 5, to = 3, cause = "hit" }); seen[a.last] = true end
+        a.rand = r
+        local n = 0
+        for _ in pairs(seen) do n = n + 1 end
+        check(n >= 6, "all six Dante drop lines reachable from S (got " .. n .. ")")
+    end
     announcer.configure(a, "dante", 100, false)
     local n = #fa.played
     announcer.on_event(a, { type = "rank_down", from = 7, to = 5, cause = "hit" })
     eq(#fa.played, n, "drop lines off")
     announcer.configure(a, "morrison", 100, true)
-    announcer.on_event(a, { type = "rank_down", from = 6, to = 4, cause = "hit" }); eq(a.last, "morrison/drop_1.ogg", "Morrison SS = 634 = drop_1..3")
-    announcer.on_event(a, { type = "rank_down", from = 5, to = 3, cause = "hit" }); eq(a.last, "morrison/drop_4.ogg", "Morrison S = drop_4/5")
-    announcer.on_event(a, { type = "rank_down", from = 7, to = 5, cause = "hit" }); eq(a.last, "morrison/drop_6.ogg", "Morrison SSS = drop_6/7")
+    for from = 5, 7 do
+        a.last = nil
+        announcer.on_event(a, { type = "rank_down", from = from, to = 3, cause = "hit" })
+        check(a.last and a.last:find("^morrison/drop_%d"), "a Morrison drop line at rank " .. from)
+    end
     announcer.configure(a, "nico", 100, true)
     announcer.on_event(a, { type = "rank_down", from = 5, to = 3, cause = "hit" }); check(a.last:find("^nico/drop_"), "Nico any drop")
     announcer.configure(a, "default", 100, true)
@@ -421,7 +639,7 @@ case("announcer (dhw_audio): .flac paths, volume 0..1, previous line stopped, no
     eq(fa.stopped[1], "dhw/dante/rank_B_1.flac", "the B line was stopped before the A line")
     announcer.on_event(a, { type = "rank_down", from = 5, to = 3, cause = "hit" })
     eq(fa.stopped[2], "dhw/dante/rank_A_1.flac", "A line stopped before the drop line")
-    eq(a.last, "dante/drop_3.flac", "S -> drop_3/4")
+    check(a.last and a.last:find("^dante/drop_%d%.flac"), "S -> a drop line")
     announcer.configure(a, "off", 50, true)
     eq(a.nloaded, 0, "off unloads"); eq(fa.unloaded, 7, "all unloaded")
     -- a failing load keeps the plugin's message
@@ -625,9 +843,42 @@ package.loaded["DevilHunterWilds.hud"] = {
     end,
 }
 d2d = { register = function(i, d) init_fns[#init_fns + 1] = i; draw_fns[#draw_fns + 1] = d end }
+-- fake Wilds panels and bar drawing, for the bars watchdog case (the real ones have bars_test.lua)
+local FBG = { hidden = false, failed = false, hides = 0, restores = 0 }
+function FBG.read(inp) inp.ok, inp.hp, inp.red, inp.st = true, 100.0, 100.0, 100.0 end
+function FBG.panels(inp, hide)
+    inp.game_shows, inp.heat, inp.cold, inp.danger = true, false, false, false
+    if hide then FBG.hidden = true; FBG.hides = FBG.hides + 1 end
+end
+function FBG.restore() if FBG.hidden then FBG.restores = FBG.restores + 1 end; FBG.hidden = false end
+function FBG.retry() FBG.failed = false end
+package.loaded["DevilHunterWilds.bars_game"] = FBG
+local FHB = { draws = 0, throw = false }
+function FHB.init() return 1, 0 end
+function FHB.counts() return 1, 0 end
+function FHB.draw() if FHB.throw then error("draw broke") end end
+function FHB.draw_party(sts, inps, n) FHB.party_draws = FHB.party_draws + 1; if FHB.party_throw then error("party draw broke") end end
+FHB.party_draws = 0
+package.loaded["DevilHunterWilds.hud_bars"] = FHB
+-- fake party gauges (the real ones have party_test.lua): row 1 is a support hunter with key FPG.key, rows 2-4 are empty
+local FPG = { hidden = false, failed = false, rows = 0, hides = 0, restores = 0, key = 5001, hp = 80.0 }
+function FPG.read(rows)
+    for i = 1, 4 do rows[i].ok = false end
+    local r = rows[1]
+    r.ok, r.shown, r.hp, r.red, r.max, r.max_nom, r.x, r.y, r.key = true, true, FPG.hp, FPG.hp, 100.0, 100.0, 97.0, 246.2, FPG.key
+    FPG.rows = 1
+    return true
+end
+function FPG.hide(on) if on then FPG.hidden = true; FPG.hides = FPG.hides + 1 else FPG.restore() end end
+function FPG.restore() if FPG.hidden then FPG.restores = FPG.restores + 1 end; FPG.hidden = false end
+function FPG.retry() FPG.failed = false end
+package.loaded["DevilHunterWilds.party_game"] = FPG
 
 dofile("src/reframework/autorun/DevilHunterWilds.lua")
 local R = _G.DevilHunterWilds
+R.settings.v.bars_on = false   -- the bars have their own test (bars_test.lua); this stub engine has no health or GUI objects
+R.settings.v.boss_on = false   -- likewise the monster bar (boss_test.lua)
+R.settings.v.party_bars_on = false   -- and the party bars (party_test.lua)
 for _, f in ipairs(init_fns) do f() end
 
 local function step(n)
@@ -1068,6 +1319,114 @@ case("main: no allocation in the idle frame loop", function()
     collectgarbage("restart")
     check(grown < 20, ("3000 idle frames allocated %.1f KB (stub engine included)"):format(grown))
     print(("        (3000 idle frames: %.1f KB total, %.3f KB per frame, stubs included)"):format(grown, grown / 3000))
+end)
+
+case("bars watchdog: Wilds' bars are hidden only while ours really draw; a broken frame() gives them back", function()
+    local S = R.settings
+    local function frames_only(n)       -- the d2d callback never runs: no d2d plugin
+        for _ = 1, n do now_t = now_t + 1 / 60; for _, f in ipairs(frame_fns) do f() end end
+    end
+    S.v.bars_on = true
+    R.bars_drawn = 0                    -- as on a fresh start: the draw callback has never run
+    frames_only(120)
+    check(not FBG.hidden and FBG.hides == 0, "no d2d: Wilds' bars never hidden")
+    step(3)
+    check(FBG.hidden, "drawing: hidden")
+    FHB.throw = true
+    step(20)
+    check(not FBG.hidden, "the draw keeps throwing: restored within 0.25 s")
+    FHB.throw = false
+    step(3)
+    check(FBG.hidden, "drawing again: hidden again")
+    frames_only(20)
+    check(not FBG.hidden, "the d2d callback stopped: restored")
+    step(3)
+    check(FBG.hidden, "hidden again")
+    -- 500 fps with d2d capped at 60 redraws a second (a draw every 8th frame): stays hidden, no flicker
+    local restores = FBG.restores
+    for i = 1, 400 do
+        now_t = now_t + 1 / 500
+        for _, f in ipairs(frame_fns) do f() end
+        if i % 8 == 0 then for _, f in ipairs(draw_fns) do f() end end
+    end
+    check(FBG.hidden and FBG.restores == restores, "high fps, capped d2d: hidden throughout")
+    local settings_mod = package.loaded["DevilHunterWilds.settings"]
+    local tick = settings_mod.tick
+    settings_mod.tick = function() error("frame broke") end
+    step(1)
+    settings_mod.tick = tick
+    check(not FBG.hidden, "frame() threw: Wilds' bars back at once")
+    eq(R.bars.view.visible, false, "frame() threw: our frozen bars blanked")
+    S.v.bars_on = false
+    step(3)
+    check(not FBG.hidden, "off: not hidden")
+end)
+
+case("party bars watchdog: Wilds' gauges are hidden only while ours draw; setting off, a failure and a broken frame() give them back", function()
+    local S = R.settings
+    local function frames_only(n)
+        for _ = 1, n do now_t = now_t + 1 / 60; for _, f in ipairs(frame_fns) do f() end end
+    end
+    S.v.bars_on = false
+    S.v.party_bars_on = true
+    R.party_drawn = 0
+    FPG.hidden, FPG.hides, FPG.restores = false, 0, 0
+    frames_only(120)
+    check(not FPG.hidden and FPG.hides == 0, "no d2d: Wilds' party gauges never hidden")
+    step(3)
+    check(FPG.hidden, "drawing: hidden")
+    check(R.party[1].view.visible, "the party model shows the row")
+    local d0 = FHB.party_draws
+    step(2)
+    check(FHB.party_draws > d0, "the d2d callback draws the party bars")
+    FHB.party_throw = true
+    step(20)
+    check(not FPG.hidden, "the party draw keeps throwing: restored within 0.25 s")
+    FHB.party_throw = false
+    step(3)
+    check(FPG.hidden, "drawing again: hidden again")
+    frames_only(20)
+    check(not FPG.hidden, "the d2d callback stopped: restored")
+    step(3)
+    check(FPG.hidden, "hidden again")
+    -- a hunter swapped in the same row: the model forgets the jump (no chunk, no flash)
+    check(R.party[1].have_prev, "tracking the row")
+    FPG.key, FPG.hp = 7777, 30.0           -- another hunter with much less health appears in the row
+    frames_only(1)
+    eq(R.party_input[1].key, 7777, "the key arrived")
+    check(R.party[1].have_prev, "tracking again right after the reset")
+    check(not R.party[1].view.chunk_on, "no damage chunk from the swap")
+    FPG.hp = 10.0                          -- the same hunter really takes a hit
+    frames_only(1)
+    check(R.party[1].view.chunk_on, "a real hit on the same hunter still makes its chunk")
+    FPG.hp = 80.0
+    -- settings off: gauges back at once, the bars fade and the draw stops counting hits
+    S.v.party_bars_on = false
+    step(1)
+    check(not FPG.hidden, "setting off: Wilds' gauges back at once")
+    for _ = 1, 30 do step(1) end
+    check(not R.party[1].view.visible, "setting off: our bars faded out")
+    S.v.party_bars_on = true
+    step(3)
+    check(FPG.hidden, "on again: hidden again")
+    -- a broken frame() gives them back and blanks the views
+    local settings_mod = package.loaded["DevilHunterWilds.settings"]
+    local tick2 = settings_mod.tick
+    settings_mod.tick = function() error("frame broke") end
+    step(1)
+    settings_mod.tick = tick2
+    check(not FPG.hidden, "frame() threw: Wilds' gauges back at once")
+    eq(R.party[1].view.visible, false, "frame() threw: our frozen party bars blanked")
+    -- the feature failing (repeated read failures) restores and logs once
+    step(3)
+    FPG.failed = true
+    FPG.read = function(rows) for i = 1, 4 do rows[i].ok = false end end
+    local nlogs = #logs
+    step(5)
+    check(not FPG.hidden, "failed feature: gauges stay Wilds'")
+    eq(#logs, nlogs + 1, "failure logged once")
+    S.v.party_bars_on = false
+    S.v.bars_on = false
 end)
 
 print(("glue_test: %d cases ok"):format(cases))

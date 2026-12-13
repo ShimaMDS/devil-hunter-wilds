@@ -5,6 +5,14 @@
 package.path = "src/reframework/autorun/?.lua;" .. package.path
 
 local music = require("DevilHunterWilds.music")
+-- The cases below check the plain DMC5 port; the smoother blends of 2026-12-13 (P_RISE / P_FALL glide, RISER_WAIT_LOW,
+-- DROP_HOLD) are switched off for them and tested on their own at the end ("smooth: ...").
+local SMOOTH = { P_RISE = music.P_RISE, P_FALL = music.P_FALL, RISER_WAIT_LOW = music.RISER_WAIT_LOW, DROP_HOLD = music.DROP_HOLD }
+local function dmc5_exact(on)
+    if on then music.P_RISE, music.P_FALL, music.RISER_WAIT_LOW, music.DROP_HOLD = 1e9, 1e9, false, 0
+    else for k, v in pairs(SMOOTH) do music[k] = v end end
+end
+dmc5_exact(true)
 
 local cases, skipped = 0, 0
 local function check(cond, what)
@@ -237,7 +245,7 @@ end
 
 case("library: scan finds the known ids, sorted in the known order; glob results are used when given", function()
     local env = stub_lib()
-    eq(#env.P.lib.list, 20, "20 known tracks"); eq(env.P.lib.list[1].id, "nero", "Nero first"); eq(env.P.lib.list[5].id, "vm", "Silver Bullet fifth")
+    eq(#env.P.lib.list, 21, "21 known tracks"); eq(env.P.lib.list[1].id, "nero", "Nero first"); eq(env.P.lib.list[5].id, "vm", "Vergil's rank-driven Bury the Light fifth")
     check(env.P.scan.done, "scan done")
     local probes = {}
     local env2 = new_env({ load_json = function(rel) probes[#probes + 1] = rel; return { format = "dhw-music-1", title = "X", nodes = {}, states = {} } end })
@@ -251,10 +259,10 @@ case("library: titles, games and types from the real manifests", function()
     if not HAVE_REAL then skipped = skipped + 1; print("        (skipped: no extracted music)"); return end
     local env = new_env()
     music.scan_all(env.P)
-    eq(#env.P.lib.list, 20, "20 tracks"); check(env.P.lib.by_id.nero.type == "dynamic" and env.P.lib.by_id.vergil.type == "straight", "types inferred")
+    eq(#env.P.lib.list, 21, "21 tracks"); check(env.P.lib.by_id.nero.type == "dynamic" and env.P.lib.by_id.vergil.type == "straight", "types inferred")
     eq(env.P.lib.by_id.nero.label, "Nero - Devil Trigger", "character theme label")
     eq(env.P.lib.by_id.vergil.label, "Vergil - Bury the Light", "Vergil")
-    eq(env.P.lib.by_id.vm.label, "Silver Bullet (DMC5)", "Silver Bullet")
+    eq(env.P.lib.by_id.vm.label, "Vergil - Bury the Light (rank-driven)", "vm = Vergil's rank-driven Bury the Light")
     eq(env.P.lib.by_id.dmc1_public_enemy.label, "Public Enemy (DMC1)", "DMC1")
     eq(env.P.lib.by_id.dmc3se_vergil_battle_1.label, "Vergil Battle-1 (DMC3 SE)", "SE tag")
     eq(env.P.lib.by_id.dmc4_the_time_has_come.label, "The Time Has Come (DMC4)", "DMC4")
@@ -561,7 +569,9 @@ case("riser re-arm per theme: Subhuman (curve_only) comes back as soon as the ra
     eq(music.RISER_REARM.dante, "curve_only"); eq(music.RISER_REARM.nero, "marker")
 end)
 
-case("Silver Bullet (vm, boss mode): rank still switches low / high, p stays 0 (no build / swell), riser never on", function()
+case("boss mode (a theme set to \"boss\"): rank still switches low / high, p stays 0 (no build / swell), riser never on", function()
+    eq(music.THEME_MODE.vm, nil, "vm is a normal rank theme (it is Bury the Light, not Silver Bullet)")
+    music.THEME_MODE.vm = "boss"
     local env = new_env({ lead = 0, theme = "vm" })
     env.events = { { 0.0, "combat", 4, 0.9 }, { 40.0, nil, 6, 0.5 }, { 80.0, nil, 2, 0.0 } }
     run_until(env, 20.0)
@@ -580,7 +590,36 @@ case("Silver Bullet (vm, boss mode): rank still switches low / high, p stays 0 (
     end
     check(hi, "S+ switched to the high playlist"); check(lo, "the drop switched back to the low playlist")
     eq(env.P.p, 0.0, "p still 0"); eq(#filter(env.trace, "seg", "riser"), 0, "no riser segment, whole fight")
-    eq(music.THEME_MODE.vm, "boss")
+    music.THEME_MODE.vm = nil
+end)
+
+case("Silver Bullet (phase-driven): follows the monster's phase or the style rank; p stays 0, no riser", function()
+    if not HAVE_REAL then skipped = skipped + 1; print("        (skipped: no extracted music)"); return end
+    local ok, m = pcall(load_manifest, "DevilHunterWilds/music/silver_bullet/manifest.json")
+    if not ok or type(m) ~= "table" then skipped = skipped + 1; print("        (skipped: Silver Bullet not extracted)"); return end
+    local start, dt, rush = m.phases.start, m.phases.dt, m.phases.rush
+    -- the monster: rank SSS changes nothing; enrage -> DT, low HP -> rush
+    local env = new_env({ lead = 0, theme = "silver_bullet" })
+    env.P.follow = "monster"
+    env.events = { { 0.0, "combat", 7, 0.9 } }
+    run_until(env, 10.0)
+    eq(env.P.music.node, music.ik(start), "monster phase 0: the opening section although the rank is SSS")
+    eq(env.P.p, 0.0, "p fixed at 0")
+    music.set_phase(env.P, 1); run_until(env, 20.0)
+    eq(env.P.music.node, music.ik(dt), "enraged: the Devil Trigger section")
+    music.set_phase(env.P, 2); run_until(env, 30.0)
+    eq(env.P.music.node, music.ik(rush), "low HP: the rush")
+    eq(#filter(env.trace, "seg", "riser"), 0, "no riser")
+    -- the style rank: A = opening, S = DT, SS = rush, back to B = opening
+    env = new_env({ lead = 0, theme = "silver_bullet" })
+    env.P.follow = "rank"
+    music.set_phase(env.P, 2)   -- ignored when following the rank
+    env.events = { { 0.0, "combat", 4, 0.5 }, { 10.0, nil, 5, 0.2 }, { 20.0, nil, 6, 0.2 }, { 30.0, nil, 2, 0.0 } }
+    run_until(env, 9.0); eq(env.P.music.node, music.ik(start), "A: opening")
+    run_until(env, 19.0); eq(env.P.music.node, music.ik(dt), "S: Devil Trigger")
+    run_until(env, 29.0); eq(env.P.music.node, music.ik(rush), "SS: rush")
+    run_until(env, 45.0); eq(env.P.music.node, music.ik(start), "B: back to the opening")
+    eq(env.P.p, 0.0, "p still 0")
 end)
 
 case("RTPC value: rank + fill below S, rank + fill / 3 for S, SS and SSS (one 3000-point scale)", function()
@@ -778,6 +817,69 @@ case("no allocation in steady frames: 3000 straight frames and 290 dynamic frame
     check(env2.api.vol_calls > calls0, "the gauge moved volumes")
     check(grown < 1.0, ("290 dynamic frames allocated %.2f KB"):format(grown))
     print(("        (290 dynamic frames with RTPC updates: %.3f KB)"):format(grown))
+end)
+
+-- ------------------------------------------------------------------ smoother blends (2026-12-13)
+dmc5_exact(false)
+
+case("smooth: the stems' RTPC value glides to p (rise 1 / s, fall 2 / s); a fresh combat start takes p at once", function()
+    local env = new_env({ lead = 0 })
+    env.events = { { 0.0, "combat", 3, 0.5 }, { 1.5, nil, 4, 0.6 }, { 4.0, nil, 1, 0.0 } }
+    run_until(env, 0.5)
+    near(env.P.pa, 3.5, 1e-9, "combat start: no glide from 0")
+    run_until(env, 2.0)
+    near(env.P.pa, 4.0, 0.04, "half a second after the jump to 4.6: 3.5 + 0.5")
+    run_until(env, 3.0)
+    near(env.P.pa, 4.6, 1e-9, "arrived")
+    run_until(env, 4.5)
+    near(env.P.pa, 3.6, 0.04, "falling at 2 / s from 4.6")
+    run_until(env, 6.0)
+    near(env.P.pa, 1.0, 1e-9, "arrived at 1.0")
+    local main = handles_of(env, "audio/545517580_1.flac")[1]
+    check(main and main.vol > 0, "main stem playing")
+end)
+
+case("smooth: an SSS -> B drop is held until DROP_HOLD before its cue; back at S in time = no drop at all", function()
+    local function run(events)
+        local env = new_env({ lead = 0 })
+        env.events = events
+        run_until(env, 75.0)
+        return env
+    end
+    -- the plain port, for the cue the drop lands on
+    dmc5_exact(true)
+    local exact = run({ { 0.0, "combat", 5, 0.0 }, { 40.0, nil, 3, 0.0 } })
+    dmc5_exact(false)
+    local function drops(env)
+        local out = {}
+        for _, e in ipairs(filter(env.trace, "switch", "music")) do
+            if e.from == env.P.T.combat_key[6] and e.to == env.P.T.combat_key[4] then out[#out + 1] = e end
+        end
+        return out
+    end
+    local ex = drops(exact)
+    eq(#ex, 1, "the plain port drops once")
+    local held = run({ { 0.0, "combat", 5, 0.0 }, { 40.0, nil, 3, 0.0 } })
+    local hd = drops(held)
+    eq(#hd, 1, "held drop still lands"); near(hd[1].sync, ex[1].sync, 1e-6, "on the same cue")
+    check(ex[1].sync - 40.0 > music.DROP_HOLD, "this cue is far enough away to be held (" .. ex[1].sync .. ")")
+    eq(held.P.stats.drops_held, 1, "counted as held")
+    local back = run({ { 0.0, "combat", 5, 0.0 }, { 40.0, nil, 3, 0.0 }, { 42.0, nil, 5, 0.2 } })
+    eq(#drops(back), 0, "back at S 2 s later: the high section never left")
+    eq(back.P.stats.drops_cancelled, 1, "counted as cancelled")
+end)
+
+case("smooth: after the high section the riser waits for the low music on Subhuman too (no riser over the vocals)", function()
+    local env = new_env({ lead = 0, theme = "dante" })
+    env.events = { { 0.0, "combat", 3, 0.0 }, { 20.0, nil, 5, 0.0 }, { 60.0, nil, 3, 0.0 } }
+    run_until(env, 100.0)
+    local music_sw = filter(env.trace, "switch", "music")
+    local low_at
+    for _, e in ipairs(music_sw) do if e.from == env.P.T.combat_key[6] then low_at = e.sync end end
+    check(low_at, "the music went back to the low section")
+    local rs = filter(env.trace, "switch", "riser")
+    check(#rs >= 3, "on, off at S, on again (" .. #rs .. ")")
+    check(rs[3].sync >= low_at, ("riser back at %.2f, not before the low music at %.2f"):format(rs[3].sync, low_at))
 end)
 
 print(("music_test: %d cases ok"):format(cases))

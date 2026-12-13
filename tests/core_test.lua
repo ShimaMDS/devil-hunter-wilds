@@ -567,6 +567,12 @@ case("multi-hit extras: a quarter of a light hit (DMC5 core), x repeat_mult afte
     g = S.gauge
     dmc.extra_hit(S, { key = "mh" })
     check(approx(S.gauge - g, 15 * 0.25), "repeat instance: extras x repeat_mult")
+    g = S.gauge
+    dmc.extra_hit(S, { key = "mh", extra_repeat_mult = 1.0 })
+    check(approx(S.gauge - g, 15), "repeat instance, extra_repeat_mult 1: full extra (per-weapon MULTI)")
+    S.grace_left = 0.0
+    dmc.extra_hit(S, { key = "mh", no_grace = true })
+    check(S.grace_left == 0.0, "no_grace (companion hits): the drain grace is not renewed")
     fresh({ pts_extra = 0 })
     dmc.hit(S, { key = "z", heavy = false }); g = S.gauge
     dmc.extra_hit(S, { key = "z" })
@@ -581,6 +587,9 @@ case("multi-hit extras: a quarter of a light hit (DMC5 core), x repeat_mult afte
     a = st.style
     style.extra_hit(st, { key = "a" })
     check(st.style == a + 1, "MHGU core repeat: 3 // 2 = 1")
+    a = st.style
+    style.extra_hit(st, { key = "a", extra_repeat_mult = 1.0 })
+    check(st.style == a + 3, "MHGU core repeat, extra_repeat_mult 1: full 3")
 end)
 
 case("big hit bonus: pts_heavy x scale (DMC5 core), x repeat_mult after a repeat; MHGU core floor(20 x scale)", function()
@@ -599,6 +608,85 @@ case("big hit bonus: pts_heavy x scale (DMC5 core), x repeat_mult after a repeat
     local a = st.style
     style.big_hit(st, { key = "g", points_scale = 1.5 })
     check(st.style == a + 30, "MHGU core: 20 x 1.5")
+end)
+
+case("per-weapon repeat cut: move.repeat_mult replaces tune.repeat_mult for the hit and what follows it", function()
+    fresh()
+    local mv = { key = "r", heavy = false, repeat_mult = 0.5 }
+    dmc.hit(S, mv)
+    local g = S.gauge
+    dmc.hit(S, mv)                                   -- repeat: 60 x 0.5
+    check(approx(S.gauge - g, 30), "repeat pays x0.5, got " .. (S.gauge - g))
+    g = S.gauge
+    dmc.extra_hit(S, { key = "r" })                  -- extra of a repeat: the hit's 0.5, not 0.25
+    check(approx(S.gauge - g, 7.5), "extra of a repeat x0.5")
+    g = S.gauge
+    dmc.upgrade(S, { key = "r" })                    -- (150 - 60) x 0.5
+    check(approx(S.gauge - g, 45), "upgrade of a repeat x0.5")
+    fresh()
+    local plain = { key = "p", heavy = false }
+    dmc.hit(S, plain); g = S.gauge; dmc.hit(S, plain)
+    check(approx(S.gauge - g, 15), "no repeat_mult: tune's 0.25")
+end)
+
+case("skill bonus: flat points, grace, no timer, no meters; total counts every point", function()
+    fresh()
+    dmc.bonus(S, 300)
+    check(S.rank == 1 or S.gauge > 0, "bonus scored")
+    check(S.ntimers == 0, "no move timer")
+    check(approx(S.total, 300), "total 300")
+    check(S.grace_left > 0, "holds off the drain")
+    local g, r = S.gauge, S.rank
+    dmc.bonus(S, 0); dmc.bonus(S, -5); dmc.bonus(S, nil)
+    check(S.gauge == g and S.rank == r and approx(S.total, 300), "zero / negative / nil add nothing")
+end)
+
+case("score.lua: success actions give one bonus per kind per gap; attempts and the follow-up attack give none", function()
+    local score = require("DevilHunterWilds.score")
+    fresh()
+    local sc = score.new({ core = dmc, s = S, weapon_key = function() return "DB" end })
+    score.action_changed(sc, 1, "Wp02Action.cKijinDodge", 0.0)
+    check(S.total == 0, "a plain dodge: nothing")
+    score.action_changed(sc, 2, "Wp02Action.cJustDodgeFront", 0.1)
+    check(approx(S.total, score.BONUS_PTS.evade), "perfect evade pays")
+    score.action_changed(sc, 3, "Wp02Action.cJustDodgeAttack", 0.3)
+    score.action_changed(sc, 4, "Wp02Action.cJustDodgeBack", 0.6)
+    check(approx(S.total, score.BONUS_PTS.evade), "follow-up attack and a second just-dodge inside the gap: nothing")
+    score.action_changed(sc, 5, "Wp09Action.cGuardReaction_Tech", 0.7)
+    check(approx(S.total, score.BONUS_PTS.evade + score.BONUS_PTS.guard), "perfect guard: its own kind")
+    score.action_changed(sc, 6, "Wp06Action.cGuardReaction_Small", 0.8)
+    score.action_changed(sc, 7, "Wp03Action.cMikiriSlash", 0.9)
+    check(approx(S.total, score.BONUS_PTS.evade + score.BONUS_PTS.guard), "a plain guard reaction or a counter attempt: nothing")
+    score.action_changed(sc, 8, "Wp11Action.cJustDodge", 2.0)
+    check(approx(S.total, 2 * score.BONUS_PTS.evade + score.BONUS_PTS.guard), "Bow's Discerning Dodge after the gap pays")
+    check(sc.bonus_n.evade == 2 and sc.bonus_n.guard == 1, "counts")
+end)
+
+case("score.lua: a counter and a perfect evade share one window; a guard has its own", function()
+    local score = require("DevilHunterWilds.score")
+    fresh()
+    local sc = score.new({ core = dmc, s = S, weapon_key = function() return "DB" end })
+    local P = score.BONUS_PTS
+    check(score.bonus_event(sc, "counter", 1.0), "LS counter pays")
+    check(not score.bonus_event(sc, "counter", 1.5), "second counter inside the gap: nothing")
+    score.action_changed(sc, 1, "Wp02Action.cJustDodgeFront", 1.6)
+    check(approx(S.total, P.counter), "perfect evade right after a counter (same dodge): nothing")
+    check(score.bonus_event(sc, "guard", 1.7), "a guard has its own window")
+    check(score.bonus_event(sc, "counter", 2.1), "after the gap: pays again")
+    check(approx(S.total, 2 * P.counter + P.guard), "total")
+    check(sc.bonus_n.counter == 2 and sc.bonus_n.guard == 1 and (sc.bonus_n.evade or 0) == 0, "counts by kind")
+end)
+
+case("score.lua: a won Power Clash (cBlockFinish) pays; the clash itself and its end do not", function()
+    local score = require("DevilHunterWilds.score")
+    fresh()
+    local sc = score.new({ core = dmc, s = S, weapon_key = function() return "Lance" end })
+    score.action_changed(sc, 1, "Wp06Action.cGuardReaction_Block", 0.0)
+    score.action_changed(sc, 2, "Wp06Action.cBlockEnd", 0.5)
+    check(S.total == 0, "clash start / end: nothing")
+    score.action_changed(sc, 3, "Wp06Action.cBlockFinish", 2.5)
+    score.action_changed(sc, 4, "Wp01Action.cBlockFinishChaseMoveSlash", 3.0)
+    check(approx(S.total, score.BONUS_PTS.clash) and sc.bonus_n.clash == 1, "the finisher pays once")
 end)
 
 case("both cores answer the same functions", function()

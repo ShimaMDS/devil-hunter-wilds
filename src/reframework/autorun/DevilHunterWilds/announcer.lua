@@ -9,14 +9,12 @@ M.RANKS = { "D", "C", "B", "A", "S", "SS", "SSS" }  -- interface rank 1..7
 M.BASE = "reframework/data/DevilHunterWilds/sound/"
 M.NAMES = { "off", "default", "dante", "nico", "morrison" }
 
--- Which drop lines answer a drop from rank (5 = S, 6 = SS, 7 = SSS); indexes into the announcer's "drop" list.
--- Dante: S = drop_3/4 (confirmed in DMC5), SS = drop_1/2, SSS = drop_5/6 (SS and SSS guessed).
--- Morrison, by event id order: ...634 (drop_1..3) = SS, ...636 (drop_4, 5) = S, ...637 (drop_6, 7) = SSS.
--- Nico: four taunt events, any line for any S+ hit (nil = all). Default has no drop lines.
-M.DROP_MAP = {
-    dante = { [5] = { 3, 4 }, [6] = { 1, 2 }, [7] = { 5, 6 } },
-    morrison = { [5] = { 4, 5 }, [6] = { 1, 2, 3 }, [7] = { 6, 7 } },
-}
+-- Which drop lines answer a drop from rank (5 = S, 6 = SS, 7 = SSS); indexes into the announcer's "drop" list
+-- (nil = any line). DMC5 (live run 2026-12-13, .claude\dmc5-analysis\live\live.md): RankDownVoiceID is random among
+-- its three voice slots whatever the rank hit at (S: 2,1,0,2,1; SS: 0,1,1,2; SSS: 1,2,1,1,2,2), and the user heard
+-- the lines rotate. So every announcer plays any of its drop lines on a hit at S+. The old per-rank map (Dante S =
+-- drop_3/4, SS = 1/2, SSS = 5/6; Morrison by event id order) is gone.
+M.DROP_MAP = {}
 
 -- Backends. Preferred: our own plugin (DevilHunterWildsAudio.dll, global table dhw_audio: names play at the same time,
 -- volume 0..1, real stop). Fallback only when dhw_audio is missing: the old ReframeworkAudio globals (volume 0..128, no

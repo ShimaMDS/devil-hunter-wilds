@@ -1,7 +1,8 @@
 -- Devil Hunter - Wilds: B4 music player. Plays DMC5's battle themes (extracted by the DHW Music Extractor into
 -- data\DevilHunterWilds\music\<id>\manifest.json + audio files) the way DMC5 does: segments chained exit cue -> entry
 -- cue, two switch layers (the music and the "riser"), rank-driven switching at Wwise's sync points, RTPC volumes from the
--- manifest's curves. All audio goes through DevilHunterWildsAudio.dll 1.2.0 (the dhw_audio table): sample-accurate
+-- manifest's curves. All audio goes through DevilHunterWildsAudio.dll 1.2.1 (the dhw_audio table; 1.2.0 has the scheduling
+-- API, 1.2.1 added set_output_gain / limiter, which DevilHunterWilds.lua needs for the music level): sample-accurate
 -- scheduling on the audio clock (play_at / stop_at), streamed files (load_stream), one music volume group.
 -- The scheduler is a port of tools\music\preview_mix.py (Cursor, Layer.switch_to); times here are seconds of the engine clock.
 --
@@ -22,25 +23,50 @@ M.FILL_AHEAD = 10.0               -- keep the playlist chained this far ahead
 M.LEAD = 0.05                     -- an "immediate" sync point is this far in the future
 M.MIN_AHEAD = 0.03                -- never schedule closer than this (the rest is skipped into the file)
 M.RTPC_PERIOD = 0.05              -- RTPC volume refresh (s), or at once when p moves by more than RTPC_DELTA
-M.RTPC_DELTA = 0.01
+M.RTPC_DELTA = 0.004             -- small: while p glides (P_RISE) the stems follow nearly every frame, no zipper steps
 M.LOADS_PER_FRAME = 4
 M.TEST_COMBAT_AFTER = 4.0         -- the Music test goes from pre-combat to full combat after this many seconds
 M.MIN_STOP_FADE = 0.02            -- every audible stop fades at least this long (no clicks)
 M.END_MARGIN = 0.25               -- a segment is released this long after it ended
 -- How a theme's riser comes back after a drop below S (read live in DMC5): "marker" = only with the first low segment after
--- the high -> low transition (Devil Trigger, Crimson Cloud, Silver Bullet); "curve_only" = its flag never goes off, the bank's
--- rules and the riser playlist's curve decide (Subhuman: back as soon as the rank is below S). Unknown dynamic themes: "marker".
+-- the high -> low transition (Devil Trigger, Crimson Cloud); "curve_only" = its flag never goes off, the bank's
+-- rules and the riser playlist's curve decide (Subhuman: back as soon as the rank is below S). Unknown dynamic themes
+-- (and vm, Vergil's rank-driven Bury the Light, not yet read live): "marker".
 M.RISER_REARM = { nero = "marker", v = "marker", vm = "marker", dante = "curve_only" }
--- Per-theme mode. "boss" (Silver Bullet, played in Mission 20 in DMC5): the rank still switches low / high, but the RTPC
--- value stays 0 for the whole fight (no build / swell layers) and the riser is never set up. Others: "rank" (default).
-M.THEME_MODE = { vm = "boss" }
+-- Per-theme mode. "boss": the rank still switches low / high, but the RTPC value stays 0 for the whole fight (no build /
+-- swell layers) and the riser is never set up. Others: "rank" (default). vm was "boss" until 2026-12-13: it had been
+-- taken for Silver Bullet (Mission 20, which runs in boss mode), but it is Vergil's rank-driven Bury the Light (the user,
+-- by ear; Mission 20 played event 3630513554, not play_vm_battle 874472278), so it is a normal rank theme now.
+M.THEME_MODE = {}
+-- Rank-driven themes outside FOUR that are still labelled "<character> - <title>"
+M.CHARACTER_LABEL = { vm = true }
+-- Phase-driven tracks (manifest "phase_driven": Silver Bullet, DMC5's Mission 20 boss music: three sections, no RTPC
+-- layers, no riser). The manifest maps ranks to sections (E-A opening, S Devil Trigger, SS / SSS rush), so following the
+-- style rank needs nothing new; following the monster (setting music_phase_follow = "monster") replaces the rank with
+-- the section's rank: phase 0 opening, 1 (enraged) Devil Trigger, 2 (low HP) rush. p stays 0 either way.
+M.PHASE_RANK = { [0] = 0, [1] = 5, [2] = 6 }
+-- Smoother blends (the user, 2026-12-13: "they could be more cleanly blended into each other when either going up a rank
+-- too fast or going down from SSS to D-B"). Three departures from the plain DMC5 port, each a constant:
+-- 1. P_RISE / P_FALL: the RTPC value the stems hear glides toward p (rank + fill) at most this many units per second, so
+--    a heavy hit or a fast climb crossfades the layers over about a second instead of stepping them in one frame (the
+--    plugin's set_voice_volume is instant). Wwise's own interpolation for DMC5's StylishRankGauge isn't known.
+-- 2. RISER_WAIT_LOW: after the high section, the riser waits for the low music to play again on every theme. DMC5's
+--    Subhuman brings it back at once (RISER_REARM "curve_only"), which put the build-up riser over ~12 s of the vocal
+--    section after every SSS -> B hit (probe.log MUS lines, 2026-12-13).
+-- 3. DROP_HOLD: a drop from the high section to the low one is decided only DROP_HOLD seconds before its sync point (the
+--    phrase-end cue, often 10+ s away). If the rank is back at S by then the drop is cancelled and the high section just
+--    carries on. Short waits (under DROP_HOLD) are committed at once, as before.
+M.P_RISE = 1.0
+M.P_FALL = 2.0
+M.RISER_WAIT_LOW = true
+M.DROP_HOLD = 5.5
 M.FOUR = { "nero", "dante", "v", "vergil" }
-M.KNOWN = { "nero", "dante", "v", "vergil", "vm",
+M.KNOWN = { "nero", "dante", "v", "vergil", "vm", "silver_bullet",
     "dmc1_public_enemy", "dmc1_ultra_violet", "dmc1_lock_and_load", "dmc2_fire_away", "dmc2_wings_of_the_guardian",
     "dmc2_shoot_the_works", "dmc3_battle_1", "dmc3_vergil_battle_2", "dmc3_devils_never_cry", "dmc4_the_time_has_come",
     "dmc4_lock_and_load_blackened", "dmc4_sworn_through_swords", "dmc3se_vergil_battle_1", "dmc3_beowulf_battle",
     "dmc4se_lets_just_see" }
--- Tracks a DMC5 install can hold (4 character themes + Silver Bullet + 15 jukebox tracks). DMC5's track list also names
+-- Tracks a DMC5 install can hold (4 character themes + Vergil's rank-driven Bury the Light + 15 jukebox tracks). DMC5's track list also names
 -- jukebox 17, "DEVILS NEVER CRY" HR/HM Ver., but no DMC5 bank holds it, so it is never counted as missing.
 M.KNOWN_COUNT = #M.KNOWN
 local REQUIRED = { "time", "load_stream", "unload", "play_at", "stop_at", "set_voice_volume", "set_group_volume" }
@@ -87,7 +113,7 @@ local function entry_of(id, m)
     local typ = track_type(m)
     local game = game_tag(m)
     local label
-    if is_four(id) then label = (type(m.character) == "string" and m.character or id) .. " - " .. title
+    if is_four(id) or M.CHARACTER_LABEL[id] then label = (type(m.character) == "string" and m.character or id) .. " - " .. title
     else label = title .. " (" .. game .. ")" end
     return { id = id, title = title, type = typ, game = game, jukebox = m.jukebox, label = label }
 end
@@ -163,10 +189,13 @@ function M.new(cfg)
         lib = { list = {}, by_id = {} },
         scan = { done = false },
         theme = "random", pool = nil, volume = 70, riser_on = true, vol_dirty = true,
+        follow = "monster", phase = 0,   -- phase-driven tracks: follow "monster" (M.set_phase) or "rank"
         last_random = nil,
         T = nil, music = nil, riser = nil,
         state = "off", want = "off", test = nil,
         p = 0.0, rank = 0, rtpc_t = -1e9, rtpc_p = -1.0,
+        pa = 0.0, pa_t = nil,        -- the RTPC value the stems hear (p gliding at P_RISE / P_FALL) and its clock
+        drop_at = nil,               -- a held high -> low drop: its sync time (DROP_HOLD)
         streams = {}, nstreams = 0, loads_left = 0,
         stats = { segments = 0, switches = 0, loads = 0, unloads = 0, plays = 0, play_fail = 0, volume_calls = 0 },
         err = "", avail = nil, avail_why = "", disabled = false, logged = {},
@@ -198,7 +227,7 @@ function M.available(P)
         if missing then P.avail, P.avail_why = false, "the audio plugin is too old (no dhw_audio." .. missing .. ", needs 1.2.0)"
         else P.avail, P.avail_why = true, "" end
     end
-    if not P.avail then plog(P, "avail", "[DHW] music disabled: " .. P.avail_why) end
+    if not P.avail then plog(P, "avail", "music disabled: " .. P.avail_why) end
     return P.avail, P.avail_why
 end
 
@@ -223,6 +252,12 @@ function M.configure(P, v)
     P.riser_on = v.music_riser ~= false
     P.theme = v.music_theme or "random"
     P.pool = v.music_random_pool
+    P.follow = (v.music_phase_follow == "rank") and "rank" or "monster"
+end
+
+-- the monster's fight phase for phase-driven tracks: 0 opening, 1 enraged (Devil Trigger), 2 low HP (rush)
+function M.set_phase(P, phase)
+    if phase == 1 or phase == 2 then P.phase = phase else P.phase = 0 end
 end
 
 -- ------------------------------------------------------------------ playlist cursor (port of preview_mix.Cursor)
@@ -396,6 +431,7 @@ local function build_track(P, id)
         head_db = M.head_room(m), stream_prefix = "dhw_music/" .. id .. "/", files_prefix = M.FILES .. id .. "/" }
     local st = m.states
     T.pre_key, T.outro_key, T.off_key, T.silence_key = ik(st.pre_combat), ik(st.outro), ik(st.off), ik(st.silence)
+    T.phase_driven = m.phase_driven == true
     T.combat_key = {}
     local names = m.rank_names or { "SR_E", "SR_D", "SR_C", "SR_B", "SR_A", "SR_S", "SR_SS", "SR_SSS" }
     for i = 1, 8 do T.combat_key[i] = ik((st.combat_by_rank or {})[names[i]]) or T.pre_key end
@@ -430,7 +466,7 @@ local function load_stem(P, sr)
     else
         e.failed, sr.ok = true, false
         P.err = "load_stream failed for " .. sr.path .. ": " .. tostring(ok and msg or res)
-        plog(P, "load:" .. sr.name, "[DHW] music: " .. P.err)
+        plog(P, "load:" .. sr.name, "music: " .. P.err)
     end
 end
 
@@ -595,9 +631,8 @@ local function bar_beat(L, inst)
     return beat * (mt.beats_per_bar or 4), beat
 end
 
--- Move a layer to node `dst`: the sync point, the fade / cut of what sounds, the transition segment, the new node.
-local function switch_to(P, L, dst, now)
-    if dst == L.node then return end
+-- When a switch of layer L to `dst` would land if asked now (the rule's sync point); also the rule and the sounding segment.
+local function sync_of(P, L, dst, now)
     local r = find_rule(L, L.node, dst)
     local cur = current(L, now)
     local sync = now + P.lead
@@ -624,6 +659,13 @@ local function switch_to(P, L, dst, now)
     else
         mode = "Immediate"
     end
+    return sync, mode, r, cur
+end
+
+-- Move a layer to node `dst`: the sync point, the fade / cut of what sounds, the transition segment, the new node.
+local function switch_to(P, L, dst, now)
+    if dst == L.node then return end
+    local sync, mode, r, cur = sync_of(P, L, dst, now)
     local fo_t = r and r.fo_t or 0
     local fo_off = r and r.fo_off or 0
     local q = L.queue
@@ -683,7 +725,7 @@ local function start_inst(P, inst, now)
     for i = 1, #inst.stems do
         local sr = inst.stems[i]
         if sr.ok then
-            local g = stem_gain(sr, P.p)
+            local g = stem_gain(sr, P.pa)
             local ok, h, err = pcall(a.play_at, sr.name, tp, g, inst.fade_in, off)
             if ok and h then
                 sr.handle, sr.last = h, g
@@ -691,7 +733,7 @@ local function start_inst(P, inst, now)
             else
                 P.stats.play_fail = P.stats.play_fail + 1
                 P.err = "play_at " .. sr.path .. ": " .. tostring(ok and err or h)
-                plog(P, "play:" .. sr.name, "[DHW] music: " .. P.err)
+                plog(P, "play:" .. sr.name, "music: " .. P.err)
             end
         end
     end
@@ -787,9 +829,9 @@ end
 
 local function engage(P)
     local id = M.pick_track(P)
-    if not id then P.err = "no music tracks found (run the extractor)"; plog(P, "none", "[DHW] music: " .. P.err); return false end
+    if not id then P.err = "no music tracks found: run \"Extract DMC5 Music.bat\" from the DHW Music Extractor"; plog(P, "none", "music: " .. P.err); return false end
     local T, why = build_track(P, id)
-    if not T then P.err = why; plog(P, "build:" .. id, "[DHW] music: " .. why); return false end
+    if not T then P.err = why; plog(P, "build:" .. id, "music: " .. why); return false end
     P.T = T
     P.vol_dirty = true   -- the group gain carries this track's makeup gain and head room
     P.music = new_layer("music", T.m.switch, T)
@@ -797,7 +839,7 @@ local function engage(P)
     if P.riser then P.riser.node = T.riser_off end   -- DMC5 starts with the riser silent: coming in later gets the 2 s fade-in rule
     P.err = ""
     P.riser_latch = false
-    plog(P, nil, "[DHW] music: track " .. id .. " (" .. (T.m.title or "?") .. ", " .. (T.straight and "straight" or "dynamic") .. ")")
+    plog(P, nil, "music: track " .. id .. " (" .. (T.m.title or "?") .. ", " .. (T.straight and "straight" or "dynamic") .. ")")
     return true
 end
 
@@ -816,6 +858,9 @@ local function apply_state(P, now, rank)
             T = P.T
         end
         if want == "pre" then P.riser_latch = false end
+        -- a fresh start (engage, pre-combat -> combat, back from an outro) takes p as it is: no glide from 0
+        if P.state ~= "combat" then P.pa = (M.THEME_MODE[T.id] == "boss" or T.phase_driven) and 0.0 or P.p end
+        P.drop_at = nil
         local key = (want == "pre") and T.pre_key or T.combat_key[rank + 1]
         switch_to(P, P.music, key, now)
         P.state = want
@@ -902,7 +947,7 @@ function M.update(P, t, rank, gauge)
     local a = A(P)
     local okt, now = pcall(a.time)
     if not okt or type(now) ~= "number" then
-        P.err = "dhw_audio.time failed"; plog(P, "time", "[DHW] music: " .. P.err)
+        P.err = "dhw_audio.time failed"; plog(P, "time", "music: " .. P.err)
         P.want, P.state, P.test = "off", "off", nil
         return
     end
@@ -925,21 +970,53 @@ function M.update(P, t, rank, gauge)
         if test.t0 == nil then test.t0 = t end
         if P.want == "pre" and P.state == "pre" and t - test.t0 >= M.TEST_COMBAT_AFTER then P.want = "combat" end
     end
+    if P.T and P.T.phase_driven and P.follow == "monster" then rank = M.PHASE_RANK[P.phase] or 0 end
     if P.want ~= P.state then apply_state(P, now, rank) end
     local T = P.T
     if not T then return end
-    local boss = M.THEME_MODE[T.id] == "boss"
+    if T.phase_driven and P.follow == "monster" then rank = M.PHASE_RANK[P.phase] or 0 end   -- engaged this frame
+    local boss = M.THEME_MODE[T.id] == "boss" or T.phase_driven
     if boss then P.p = 0.0; p = 0.0 end   -- boss mode: the RTPC stays 0 (rank still switches low / high)
+    -- the value the stems hear glides toward p (P_RISE / P_FALL units per second of the audio clock)
+    local pa = P.pa
+    if P.pa_t and pa ~= p then
+        local dt = now - P.pa_t
+        if dt > 0 then
+            if p > pa then pa = min(p, pa + M.P_RISE * dt) else pa = max(p, pa - M.P_FALL * dt) end
+        end
+    else
+        pa = p
+    end
+    P.pa, P.pa_t = pa, now
     local ML, RL = P.music, P.riser
     if P.state == "combat" and not T.straight then
         local tgt = T.combat_key[rank + 1]
-        if tgt ~= ML.node and now >= ML.sync_until then switch_to(P, ML, tgt, now) end
+        local high = T.combat_key[6]
+        if tgt ~= ML.node and now >= ML.sync_until then
+            if P.drop_at then
+                -- a held drop: commit it DROP_HOLD before its sync point (same cue: nothing new has started since)
+                if now >= P.drop_at - M.DROP_HOLD then P.drop_at = nil; switch_to(P, ML, tgt, now) end
+            elseif ML.node == high and tgt ~= high and M.DROP_HOLD > 0 then
+                local sync = sync_of(P, ML, tgt, now)
+                if sync - now > M.DROP_HOLD then
+                    P.drop_at = sync
+                    P.stats.drops_held = (P.stats.drops_held or 0) + 1
+                else
+                    switch_to(P, ML, tgt, now)
+                end
+            else
+                switch_to(P, ML, tgt, now)
+            end
+        elseif P.drop_at and tgt == ML.node then
+            P.drop_at = nil     -- back at S before the drop was due: the high section carries on
+            P.stats.drops_cancelled = (P.stats.drops_cancelled or 0) + 1
+        end
     end
     if RL and P.state ~= "off" then
         -- Riser (DMC5, confirmed live): on from the start of full combat through A; off at the next bar once S is reached
         -- (the high playlist); it stays off through drops below S and comes back only when the first segment of the low
-        -- playlist plays again (after the high -> low transition segment).
-        if P.state == "combat" and (M.RISER_REARM[T.id] or "marker") == "marker" then
+        -- playlist plays again (after the high -> low transition segment). RISER_WAIT_LOW: every theme, Subhuman too.
+        if P.state == "combat" and (M.RISER_WAIT_LOW or (M.RISER_REARM[T.id] or "marker") == "marker") then
             if rank >= 5 then
                 P.riser_latch = true
             elseif P.riser_latch then
@@ -954,11 +1031,11 @@ function M.update(P, t, rank, gauge)
     fill(P, ML, now)
     service_layer(P, ML, now)
     if RL then fill(P, RL, now); service_layer(P, RL, now) end
-    if now - P.rtpc_t >= M.RTPC_PERIOD or abs(p - P.rtpc_p) > M.RTPC_DELTA then
-        P.rtpc_t, P.rtpc_p = now, p
+    if now - P.rtpc_t >= M.RTPC_PERIOD or abs(pa - P.rtpc_p) > M.RTPC_DELTA then
+        P.rtpc_t, P.rtpc_p = now, pa
         if not T.straight then
-            rtpc_layer(P, ML, now, p)
-            if RL then rtpc_layer(P, RL, now, p) end
+            rtpc_layer(P, ML, now, pa)
+            if RL then rtpc_layer(P, RL, now, pa) end
         end
     end
     if (P.state == "outro" or P.state == "off") and layers_empty(P) then

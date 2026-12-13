@@ -3,7 +3,11 @@
 -- turbo.lua (hunter speed) and announcer.lua (audio plugin). Failing calls are pcall'd; a feature that fails logs once.
 --
 -- M.init(cb) wires the hooks; cb = { hit = fn(rec), action = fn(id, name), cart = fn(), quest_start = fn(),
--- quest_end = fn() }, all optional. M.poll(t) runs once per frame (t = game time in seconds).
+-- quest_end = fn(), counter = fn() }, all optional. cb.counter: the master's dodge-read counter landed
+-- (app.cHunterSkill.damageMikiriSuccess: LS Foresight Slash and Iai Spirit Slash counters, 2026-12-13 in game; it
+-- did not fire on a whiffed Foresight Slash, plain dodges or perfect guards). cb.offset(state): the master's offset
+-- won (app.cHunterWeaponHandlingBase.onParrySuccess(HunterDef.PARRY_STATE): GS Offset Rising Slash 2026-12-13, with
+-- the hit's parry 200 and cParrySlashHitL after; not on perfect guards or on rising slashes that missed the timing). M.poll(t) runs once per frame (t = game time in seconds).
 -- After a poll: M.reaction (nil / "none" / "knockdown" / "caught"), M.alive, M.took_damage (set by evHit_Damage, cleared
 -- by M.take_damage()).
 
@@ -16,9 +20,12 @@ M.reaction, M.alive = nil, true
 M.in_quest = false
 M.damage_pending = false
 M.stats = { hits = 0, taken = 0, ignored_not_master = 0, ignored_not_monster = 0 }
+M.multihit = nil   -- set by the main script: function(hit, attack_data) (multihit.lua), nil = off
 M.hooks_ok = false
 M.rec = {  -- the one table handed to cb.hit; fields as in docs\spec-b2.md
     weapon = 0, action = 0, action_name = "", attack = 0, resource = 0, mv = 0.0, parry = 0.0, shell = false,
+    shell_name = "",  -- the attack owner's GameObject name (bowgun ammo: "WpGunShell_ShotGun", ...); "" if none
+    gauge = -1,       -- the weapon's own gauge level (CB: phial gauge SWORD_ENERGY_STATE 0..3; score.GAUGE); -1 = none
     damage = 0.0, large = false, t = 0.0,
 }
 
@@ -204,7 +211,11 @@ local function owner_is_boss(hit)
     local comp = owner and owner:call("getComponent(System.Type)", EC_TYPE)
     local ctx = comp and comp:get_field("_Context")
     local em = ctx and ctx:get_field("_Em")
-    return em ~= nil and em:call("get_IsBoss") == true
+    if em ~= nil and em:call("get_IsBoss") == true then
+        M.boss_hit, M.boss_hit_t = comp, M.t      -- the monster bar's "hit last" source (boss_game.note_hit)
+        return true
+    end
+    return false
 end
 
 local function on_hit_hook(args)
@@ -213,6 +224,11 @@ local function on_hit_hook(args)
         local hunter = sdk.to_managed_object(args[2])
         if not is_master(hunter) then M.stats.ignored_not_master = M.stats.ignored_not_master + 1; return end
         local hit = sdk.to_managed_object(args[3])
+        local ad = hit:get_field("<AttackData>k__BackingField")
+        if M.multihit then
+            local okm, errm = pcall(M.multihit, hit, ad)
+            if not okm then warn_once("multihit", "fair multi-hits failed: " .. tostring(errm)) end
+        end
         local dd = hit:call("get_DamageData")
         if dd == nil or dd:get_type_definition():get_full_name() ~= "app.cDamageParamEm" then
             M.stats.ignored_not_monster = M.stats.ignored_not_monster + 1
@@ -221,6 +237,11 @@ local function on_hit_hook(args)
         local r = M.rec
         local w = hunter:call("get_Weapon")
         r.weapon = w and w:get_field("_WpType") or -1
+        r.gauge = -1
+        if r.weapon == 9 then  -- Charge Blade phial gauge (app.cHunterWp09Handling, bridge 2026-12-13)
+            local wh = hunter:call("get_WeaponHandling")
+            r.gauge = wh and tonumber(try(function() return wh:call("get_SwordEnergyState") end)) or -1
+        end
         local base = M.base
         local id, name = nil, nil
         if base then id, name = read_action(base) end
@@ -228,11 +249,12 @@ local function on_hit_hook(args)
         local ai = hit:call("get_AttackIndex")
         r.attack = ai and ai._Index or -1
         r.resource = ai and ai._Resource or -1
-        local ad = hit:get_field("<AttackData>k__BackingField")
         r.mv = ad and tonumber(ad:get_field("_Attack")) or 0.0
         r.parry = ad and tonumber(ad:get_field("_ParryDamage")) or 0.0
         local ao = hit:call("get_AttackOwner")
-        r.shell = ao ~= nil and ao:call("get_Name") ~= "MasterPlayer"
+        local aname = ao and ao:call("get_Name")
+        r.shell = ao ~= nil and aname ~= "MasterPlayer"
+        r.shell_name = aname or ""
         r.damage = tonumber(dd:get_field("FinalDamage")) or 0.0
         r.large = try(owner_is_boss, hit) == true
         r.t = M.t
@@ -288,6 +310,36 @@ function M.take_damage()
     return false
 end
 
+-- damageMikiriSuccess(HunterCharacter, cAttackParamBase, bool, bool) on app.cHunterSkill: only the master's skill
+-- object counts (its address from HunterCharacter.get_HunterSkill, refreshed when the master changes)
+local skill_owner, skill_addr = nil, nil
+local function master_skill_addr()
+    local h = M.master()
+    if not h then return nil end
+    if skill_owner ~= M.addr then
+        local sk = try(function() return h:call("get_HunterSkill") end)
+        skill_owner, skill_addr = M.addr, sk and sk:get_address() or nil
+    end
+    return skill_addr
+end
+local function on_mikiri_hook(args)
+    if not cb.counter then return end
+    local ok, err = pcall(function()
+        local a = master_skill_addr()
+        if a and sdk.to_int64(args[2]) == a then cb.counter() end
+    end)
+    if not ok then warn_once("mikiri", "counter hook failed: " .. tostring(err)) end
+end
+
+local function on_parry_success_hook(args)
+    if not cb.offset then return end
+    local ok, err = pcall(function()
+        local wh = sdk.to_managed_object(args[2])
+        if wh and is_master(wh:call("get_Hunter")) then cb.offset(sdk.to_int64(args[3]) & 0xFFFFFFFF) end
+    end)
+    if not ok then warn_once("parry_success", "offset hook failed: " .. tostring(err)) end
+end
+
 local function hook(td, name, pre)
     local m = td and (td:get_method(name) or td:get_method(name:match("^[^(]+")))
     if not m then warn_once("hook:" .. name, "hook target missing: " .. name); return false end
@@ -333,6 +385,8 @@ function M.init(callbacks)
     local a = hook(HC_TD, "evHit_AttackPostProcess(app.HitInfo)", on_hit_hook)
     local b = hook(HC_TD, "evHit_Damage(app.HitInfo)", on_taken_hook)
     M.hooks_ok = a and b
+    hook(sdk.find_type_definition("app.cHunterSkill"), "damageMikiriSuccess", on_mikiri_hook)  -- optional: bonuses only
+    hook(sdk.find_type_definition("app.cHunterWeaponHandlingBase"), "onParrySuccess", on_parry_success_hook)
 end
 
 local function poll_action()

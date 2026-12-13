@@ -17,11 +17,26 @@ M.DEFAULTS = {
     turbo = false, turbo_factor = 1.20,
     turbo_mp_off = false,          -- hunter Turbo switches off while other people are in the session
     turbo_monster_mp_off = true,   -- monster Turbo (not built yet) stays off online: monsters are shared
+    multihit_fair = true,          -- multi-hits (saw, spin, pierce, arrows) get the 240 fps tick count at any frame rate
     music_on = false,              -- B4: DMC5's battle themes (needs DevilHunterWildsAudio.dll 1.2.0 and the extracted tracks)
     music_volume = 70,
     music_riser = true,            -- the build-up layer that rises with the gauge toward S
     music_theme = "random",        -- "random" | a track id (nero, dante, v, vergil, vm, dmc3_battle_1 ...)
     music_random_pool = { "nero", "dante", "v", "vergil" },   -- what Random picks from (empty = these four)
+    music_phase_follow = "monster", -- Silver Bullet's sections follow "monster" (enrage / low HP) or "rank" (S / SS)
+    -- B3: DMC5's health cells and stamina bar (hides Wilds' own two bars; the buff icons stay)
+    bars_on = true, bars_x = 4.0, bars_y = 5.0, bars_scale = 0.7,
+    bars_low_hp = 25,              -- the health pulses below this % of max HP
+    bars_glass = false,            -- Vergil's broken glass behind the cells
+    -- B3 add-on: a mini copy of the health cells for each party member, in place of Wilds' party list gauges
+    party_bars_on = true, party_bars_scale = 0.3, party_bars_dx = 0.0, party_bars_dy = 0.0,
+    -- B3 part 2: DMC5's boss bar for the monster (WildsHUD's own monster bars are switched off in WildsHUD's menu)
+    boss_on = true, boss_x = 53.6, boss_y = 94.0, boss_w = 48.0, boss_h = 1.0,
+    boss_name = true, boss_stamina = true,
+    boss_name_font = "cinzel",
+    boss_ailments = true,
+    diag_fg_watch = true,           -- [DHW-FG] lines in the REFramework log around loads (fgwatch.lua; endless loading screens)
+    boss_capture = true,            -- a notch on the health bar at the capture threshold, once the monster is capturable           -- the ailment buildup row next to the name (in its place when the name is off)      -- hud_boss.FONTS key: cinzel / cinzel_black / old_english / felix / segoe
 }
 M.FREE_STRINGS = { music_theme = true }   -- strings that are not from a fixed list
 M.MAX_POOL = 64
@@ -29,10 +44,15 @@ M.ENUMS = {
     rules = { "dmc5", "mhgu" },
     penalty = { "every_hit", "knockdown_caught" },
     announcer = { "off", "default", "dante", "nico", "morrison" },
+    music_phase_follow = { "monster", "rank" },
+    boss_name_font = { "cinzel", "cinzel_black", "old_english", "felix", "segoe" },
 }
 M.RANGES = {
     hud_x = { 0, 100 }, hud_y = { 0, 100 }, hud_scale = { 0.3, 3.0 }, volume = { 0, 100 }, turbo_factor = { 1.0, 1.3 },
     music_volume = { 0, 200 },   -- above 100 amplifies (the user asked for 200, 2026-12-09)
+    bars_x = { 0, 100 }, bars_y = { 0, 100 }, bars_scale = { 0.3, 2.0 }, bars_low_hp = { 0, 50 },
+    party_bars_scale = { 0.1, 1.5 }, party_bars_dx = { -60, 60 }, party_bars_dy = { -60, 60 },
+    boss_x = { 0, 100 }, boss_y = { 0, 100 }, boss_w = { 10, 100 }, boss_h = { 0.3, 3.0 },
 }
 M.SAVE_DELAY_S = 1.0
 
@@ -93,7 +113,9 @@ function M.new(io)
         v = M.sanitize(nil), dirty = false, dirty_t = 0.0, now = 0.0, saves = 0, err = "",
         io_load = io.load or (json and json.load_file), io_dump = io.dump or (json and json.dump_file),
         test = { mode = 0, rank = 3, fill = 0.5,     -- HUD test: mode 0 off, 1 forced rank + fill, 2 cycle every 2 s
-            mfollow = true, mrank = 3, mfill = 0.5 },  -- Music test: follow the live rank, or use this rank and fill
+            mfollow = true, mrank = 3, mfill = 0.5,    -- Music test: follow the live rank, or use this rank and fill
+        boss = false,                              -- Monster bar test: a scripted sequence (never saved)
+        bars = false },                            -- Bars test: a scripted sequence instead of the game's values (never saved)
     }
     return S
 end
@@ -128,6 +150,9 @@ end
 
 local RULES_LABELS = { "DMC5 (rank gauge)", "MHGU (Devil Hunter style points)" }
 local PENALTY_LABELS = { "Every damaging hit (DMC5)", "Knockdown and caught only" }
+local NAME_FONT_LABELS = { "Cinzel (Roman capitals)", "Cinzel Black (heavier)", "Old English (blackletter)",
+    "Felix Titling", "Segoe UI (plain, the old font)" }
+local PHASE_LABELS = { "The monster (enraged, low HP)", "Your style rank (S, SS)" }
 local ANN_LABELS = { "Off", "Default (Dismal, Crazy, Badass...)", "Dante", "Nico", "Morrison" }
 local TEST_LABELS = { "Off", "Force a rank and fill", "Cycle all ranks (rank-up every 2 s)" }
 local RANK_NAMES = { [0] = "none", "D", "C", "B", "A", "S", "SS", "SSS" }
@@ -165,16 +190,21 @@ local function pool_index(pool, id)
     return nil
 end
 
--- the Music rows. mu = { list = fn() -> { {id, label}... }, known = number, status = fn() -> text, available = fn() -> bool, why,
+-- the Music rows. mu = { list = fn() -> { {id, label}... }, known = number, status = fn() -> text, warn = fn() -> text|nil,
+-- available = fn() -> bool, why,
 -- start = fn, stop = fn, stop_now = fn, playing = fn() -> bool }
 function M.draw_music(S, mu)
     row_check(S, "music_on", "Play DMC5 battle music",
-        "Plays DMC5's battle themes during hunts, following your style rank as in DMC5. Needs DevilHunterWildsAudio.dll 1.2.0 and the tracks extracted with tools\\music\\extract_dmc5_music.py. While it's on, Wilds' own battle music is muted (its kill and quest-clear jingles still play); turning it off mid-fight gives Wilds' music back.")
+        "Plays DMC5's battle themes during hunts, following your style rank as in DMC5. Needs DevilHunterWildsAudio.dll 1.2.1 and the tracks extracted with the DHW Music Extractor. While it's on, Wilds' own battle music is muted (its kill and quest-clear jingles still play); turning it off mid-fight gives Wilds' music back.")
     local c, v = imgui.slider_int("Music volume", S.v.music_volume, 0, 200)
     if c then S.v.music_volume = v; M.touch(S) end
     tip("Loudness of the battle music: 100 = as extracted, up to 200 = twice as loud.")
     row_check(S, "music_riser", "Build-up layer", "The tension layer that swells as the rank gauge fills toward S, as in DMC5.")
+    row_enum(S, "music_phase_follow", "Silver Bullet follows", PHASE_LABELS,
+        "Silver Bullet is DMC5's boss music: an opening section, a Devil Trigger section and a final rush, with no rank layers.\nThe monster: the Devil Trigger section once it enrages, the rush below 30% health (neither goes back in the same fight).\nYour style rank: opening through A, Devil Trigger at S, rush at SS and SSS.")
     if not mu then return end
+    local warn = mu.warn and mu.warn()
+    if warn then imgui.text(warn) end
     local list = mu.list and mu.list() or {}
     local labels, cur = { "Random (from the list below)" }, 1
     for i = 1, #list do
@@ -229,6 +259,52 @@ function M.draw_music(S, mu)
     end
 end
 
+-- The "Health and stamina bars" rows. ui.bars_status = fn() -> text (optional).
+function M.draw_bars(S, ui)
+    row_check(S, "bars_on", "DMC5 health and stamina bars",
+        "Draws Devil May Cry 5's health cells and stamina bar and hides Monster Hunter Wilds' own two bars. The buff icons, sharpness and weapon gauges stay the game's own. Heat, cold, bleeding and max health loss show on our bars. Turning this off brings the game's bars back at once.")
+    row_float(S, "bars_x", "Position X (%)", 0, 100, "%.1f", "Where the top-left of the health cells sits across the screen.")
+    row_float(S, "bars_y", "Position Y (%)", 0, 100, "%.1f", "Where the top-left of the health cells sits down the screen.")
+    row_float(S, "bars_scale", "Size", 0.3, 2.0, "%.2f", "Size of both bars. 0.70 makes ten cells about as long as the game's own health bar at 1440p.")
+    row_float(S, "bars_low_hp", "Low health pulse below (%)", 0, 50, "%.0f", "The health pulses, as in DMC5, when you are at or below this share of your max health. 0 turns the low health pulse off (danger and bleeding still pulse).")
+    row_check(S, "bars_glass", "Vergil's glass", "DMC5's broken glass behind the health cells.")
+    local c, v = imgui.checkbox("Bars test##dhw_barstest", S.test.bars)
+    if c then S.test.bars = v end
+    tip("Ignores the game and cycles a scripted sequence every 3 seconds: filling, a hit with red health, a heal, heat, cold, danger, exhausted, extra stamina, max health loss and the second row growing. Works in the hub. Doesn't hide or change the game's own bars.")
+    if ui and ui.bars_status then imgui.text(tostring(ui.bars_status())) end
+    row_check(S, "party_bars_on", "Party health bars",
+        "Draws a small copy of the DMC5 health cells for each support hunter and online player, in place of the game's party list health gauges. Names, weapon icons and status icons stay the game's own. Turning this off brings the game's gauges back at once.")
+    row_float(S, "party_bars_scale", "Party bar size", 0.1, 1.5, "%.2f", "Size of the party health cells. The player's own cells use the Size above.")
+    row_float(S, "party_bars_dx", "Party bar offset X", -60, 60, "%.1f", "Moves every party bar sideways from the game's gauge spot (in 1920 x 1080 screen units).")
+    row_float(S, "party_bars_dy", "Party bar offset Y", -60, 60, "%.1f", "Moves every party bar up or down from the game's gauge spot (in 1920 x 1080 screen units).")
+    if ui and ui.party_status then imgui.text(tostring(ui.party_status())) end
+end
+
+-- The "Monster bar (DMC5 boss bar)" rows. ui.boss_status = fn() -> text, ui.boss_wilds_warning = fn() -> bool (both optional).
+function M.draw_boss(S, ui)
+    row_check(S, "boss_on", "DMC5 monster bar",
+        "Draws DMC5's boss vitality bar for the large monster you are fighting: its health with the recent-damage chunk, and below it its stamina (the tired timer while it is tired). Status icons and damage numbers stay WildsHUD's. Switch WildsHUD's own monster health and stamina bars off in WildsHUD's menu.")
+    row_float(S, "boss_x", "Position X (%)", 0, 100, "%.1f", "Where the centre of the bar sits across the screen.")
+    row_float(S, "boss_y", "Position Y (%)", 0, 100, "%.1f", "Where the centre line of the health bar sits down the screen. 94 is the bottom, as in DMC5.")
+    row_float(S, "boss_w", "Width (%)", 10, 100, "%.1f", "The width of the bar as a share of the screen width. 48 is about half the screen, as in DMC5.")
+    row_float(S, "boss_h", "Height", 0.3, 3.0, "%.2f", "Height of the bar. 1.00 is the art's size at 1080p; it follows the screen height.")
+    row_check(S, "boss_name", "Monster name", "A small name above the left end of the bar (Wilds can have two large monsters). Untick to hide it.")
+    if S.v.boss_name then
+        row_enum(S, "boss_name_font", "Name font", NAME_FONT_LABELS,
+            "The monster name's font. Cinzel is the default. A font that isn't installed falls back to the system font.")
+    end
+    row_check(S, "boss_ailments", "Ailment buildup", "Icons for the monster's ailments (paralysis, sleep, blast, stun, poison, exhaust, tranquilizer) with a gauge under each: how close it is (white), or the time left while it's active (amber). Next to the name, or in its place when the name is off. Only ailments that have started building up are shown.")
+    row_check(S, "boss_capture", "Capture mark", "Once the monster is weak enough to capture, a notch on its health bar marks the threshold. Wilds only says when a monster becomes capturable, so the notch goes where that happened (on the 5 % step it crossed: 25 % on the monsters measured).")
+    row_check(S, "boss_stamina", "Monster stamina bar", "The small bar under the name, above the health bar: the monster's stamina, or its tired timer.")
+    local c, v = imgui.checkbox("Monster bar test##dhw_bosstest", S.test.boss)
+    if c then S.test.boss = v end
+    tip("Ignores the game and loops a scripted fight every 40 seconds: filling, single hits, a flurry, a big hit, a heal, tired, another monster and death. Works in the hub.")
+    if ui and ui.boss_status then imgui.text(tostring(ui.boss_status())) end
+    if ui and ui.boss_wilds_warning and ui.boss_wilds_warning() then
+        imgui.text("WildsHUD's monster health / stamina bar is also on: switch it off in WildsHUD's menu.")
+    end
+end
+
 -- ui: { live = table of live values (see DevilHunterWilds.lua), reload_tuning = fn, reset = fn }
 function M.draw_menu(S, ui)
     if not imgui.tree_node("Devil Hunter - Wilds") then return end
@@ -255,6 +331,14 @@ function M.draw_menu(S, ui)
             local c3, f = imgui.slider_float("Test fill", S.test.fill, 0.0, 1.0, "%.2f")
             if c3 then S.test.fill = f end
         end
+        imgui.tree_pop()
+    end
+    if imgui.tree_node("Health and stamina bars") then
+        M.draw_bars(S, ui)
+        imgui.tree_pop()
+    end
+    if imgui.tree_node("Monster bar (DMC5 boss bar)") then
+        M.draw_boss(S, ui)
         imgui.tree_pop()
     end
     if imgui.tree_node("Announcer") then
@@ -285,6 +369,16 @@ function M.draw_menu(S, ui)
         row_check(S, "turbo_monster_mp_off", "Monster Turbo off in multiplayer", "For monster Turbo (coming later): monsters are shared online, so this keeps them at normal speed there.")
         imgui.tree_pop()
     end
+    row_check(S, "multihit_fair", "Fair multi-hits (240 fps ticks)",
+        "Attacks that hit many times while they touch (Charge Blade saw and spin, pierce shots, Bow arrows) lose up to about one hit at lower frame rates, because the game checks contact once per frame. This gives every frame rate the hit count of 240 fps on average. The game still decides every hit and its limits. Below about 33 fps a few hits are still lost (at most one per frame).")
+    if ui and ui.live then
+        imgui.text(string.format("Fair multi-hits: %d credited, last %.2f frames", ui.live.mh_credits or 0, ui.live.mh_last or 0))
+        imgui.text(string.format("Skill bonuses: %d perfect evades, %d perfect guards, %d counters, %d offsets, %d clashes",
+            ui.live.bonus_evade or 0, ui.live.bonus_guard or 0, ui.live.bonus_counter or 0, ui.live.bonus_offset or 0,
+            ui.live.bonus_clash or 0))
+    end
+    row_check(S, "diag_fg_watch", "Log frame generation (diagnostic)",
+        "Writes [DHW-FG] lines to the REFramework log when frame generation's state changes, around loads and fast travel, and when frames stall. It's there to find the cause of the rare endless loading screens; it costs next to nothing. The change applies at the next Reset scripts.")
     if ui and ui.reload_tuning and imgui.button("Reload tuning") then ui.reload_tuning() end
     tip("Re-reads data\\DevilHunterWilds\\tune.json (rank numbers) without restarting.")
     if ui and ui.reset and imgui.button("Reset rank and meters") then ui.reset() end

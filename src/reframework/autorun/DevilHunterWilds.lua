@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "B2 (2026-12-09)"
+local VERSION = "0.1"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -40,6 +40,53 @@ do
         elog("music.lua did not load (no music): " .. tostring(m))
     end
 end
+
+-- B3: DMC5 health and stamina bars. Each part is optional: a missing or broken one disables only the bars.
+local BM, BG, HB   -- model (pure), engine access, d2d drawing
+do
+    local ok, m = pcall(require, "DevilHunterWilds.bars_model")
+    if ok then BM = m else elog("bars_model.lua did not load (no bars): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.bars_game")
+    if ok then BG = m else elog("bars_game.lua did not load (no bars): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.hud_bars")
+    if ok then HB = m else elog("hud_bars.lua did not load (no bars): " .. tostring(m)) end
+end
+
+-- B3 add-on: party health bars (support hunters, online players). Same rule: a missing part disables only these bars.
+local PG   -- engine access (the model and the drawing are bars_model / hud_bars)
+do
+    local ok, m = pcall(require, "DevilHunterWilds.party_game")
+    if ok then PG = m else elog("party_game.lua did not load (no party bars): " .. tostring(m)) end
+end
+
+-- B3 part 2: the monster's DMC5 boss bar. Same rule: a missing or broken part disables only the monster bar.
+local KM, KG, KH   -- model (pure), engine access, d2d drawing
+do
+    local ok, m = pcall(require, "DevilHunterWilds.boss_model")
+    if ok then KM = m else elog("boss_model.lua did not load (no monster bar): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.boss_game")
+    if ok then KG = m else elog("boss_game.lua did not load (no monster bar): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.hud_boss")
+    if ok then KH = m else elog("hud_boss.lua did not load (no monster bar): " .. tostring(m)) end
+end
+
+-- Fair multi-hits (multihit.lua): every frame rate gets the 240 fps multi-hit tick count on average
+local MH
+do
+    local ok, m = pcall(require, "DevilHunterWilds.multihit")
+    if ok then MH = m else elog("multihit.lua did not load (no fair multi-hits): " .. tostring(m)) end
+end
+local mh_apply = MH and MH.apply or nil
+
+-- Frame generation watch (fgwatch.lua, setting diag_fg_watch): a [DHW-FG] trail in the REFramework log for the endless
+-- loading screens; runs whether the mod is enabled or not
+local FW
+do
+    local ok, m = pcall(require, "DevilHunterWilds.fgwatch")
+    if ok then FW = m else elog("fgwatch.lua did not load (no frame generation trail): " .. tostring(m)) end
+end
+local FW_UP = sdk.find_type_definition("via.Application"):get_method("get_UpTimeSecond()")
+local fw_started = false
 
 local S = settings.new()
 settings.load(S)
@@ -147,15 +194,33 @@ local function on_cart()
     R.core.cart(R.s)
     score.reset(sc)
 end
+local phase_of, phase_n = {}, 0   -- Silver Bullet: monster id -> fight phase (0 opening, 1 enraged, 2 low HP), sticky
+-- The music follows the highest phase any monster reached this quest, not the selected monster's: with two monsters,
+-- switching the lock-on between an enraged and a calm one flipped the sections back and forth and restarted them (the
+-- user, 2026-12-13). Cleared at quest edges with phase_of.
+local fight_phase = 0
+
 local function on_quest_edge()
     charge_hold.on = false
+    phase_of, phase_n, fight_phase = {}, 0, 0
     if MP then music.end_battle(MP) end
     if not R.core then return end
     R.core.reset(R.s)
     score.reset(sc)
 end
 
-game.init({ hit = on_hit, action = on_action, cart = on_cart, quest_start = on_quest_edge, quest_end = on_quest_edge })
+local function on_counter()
+    if not S.v.enabled or not R.core then return end
+    score.bonus_event(sc, "counter", game.t)
+end
+
+local function on_offset(state)
+    if not S.v.enabled or not R.core then return end
+    score.bonus_event(sc, "offset", game.t)
+end
+
+game.init({ hit = on_hit, action = on_action, cart = on_cart, quest_start = on_quest_edge, quest_end = on_quest_edge,
+    counter = on_counter, offset = on_offset })
 rebuild()
 ilog("Devil Hunter - Wilds " .. VERSION .. " loaded; rules " .. tostring(R.rules) .. "; hooks " .. tostring(game.hooks_ok))
 
@@ -244,16 +309,31 @@ local scan_wait = 120
 -- go up by 100%". Set once the plugin answers (it may load after this script); older plugins have no such call.
 local OUTPUT_GAIN = 2.0
 local out_gain_set = false
+local audio_old = false   -- the plugin has no set_output_gain (< 1.2.1): music and announcer at half level, no limiter
 local function output_gain()
     if out_gain_set then return end
     local d = dhw_audio
     if type(d) ~= "table" then return end
-    if type(d.set_output_gain) ~= "function" then out_gain_set = true; return end   -- 1.2.0: unity, nothing to do
+    if type(d.set_output_gain) ~= "function" then   -- 1.2.0: unity, nothing to do but warn in the menu
+        out_gain_set, audio_old = true, true
+        ilog("DevilHunterWildsAudio.dll is older than 1.2.1 (no set_output_gain): music and announcer play at half level")
+        return
+    end
     local ok, res = pcall(d.set_output_gain, OUTPUT_GAIN)
     out_gain_set = true
     if ok and res == true then ilog(("audio output gain x%.1f (limited at -1 dBFS)"):format(OUTPUT_GAIN))
     else elog("audio output gain failed: " .. tostring(ok and res or res)) end
 end
+
+local MUSIC_RUSH_HP = 0.30   -- Silver Bullet's final rush below this share of the monster's health
+-- The selected monster's input, filled by boss_frame (monster bar section below) and read here for the music phase. It
+-- must be declared before music_frame: declared below it (until 2026-12-13), music_frame read an undefined global and
+-- raised every frame while the music was on ("music failed: attempt to index a nil value (global 'kinp')").
+local kinp = {
+    ok = false, on = false, game_shows = true, id = 0, hp = 0.0, hp_max = 1.0, dead = false, has_st = false,
+    st = 0.0, st_max = 1.0, tired = false, tired_left = 0.0, tired_len = 0.0, name = "", angry = false,
+    cap_on = false, cap_t = 0.0,
+}
 
 local function music_frame(t, v, enabled)
     output_gain()
@@ -277,6 +357,25 @@ local function music_frame(t, v, enabled)
         local b = game.music_battle()   -- called every frame while on (a gap re-syncs it)
         if b ~= nil and not testing then music.set_battle(MP, b) end
     end
+    if on and not testing and kinp.ok and not S.test.boss then
+        -- Silver Bullet's phase: enraged -> Devil Trigger, below MUSIC_RUSH_HP -> rush; neither goes back this fight
+        local id = kinp.id
+        local ph = phase_of[id]
+        if ph == nil then
+            phase_n = phase_n + 1
+            if phase_n > 32 then phase_of, phase_n = {}, 1 end
+            ph = 0
+        end
+        if kinp.angry and ph < 1 then ph = 1 end
+        if kinp.hp_max > 0 and kinp.hp < kinp.hp_max * MUSIC_RUSH_HP and not kinp.dead then ph = 2 end
+        if ph > fight_phase then
+            ilog(("music phase %s: %s at %.1f %% HP"):format(ph == 1 and "Devil Trigger (enraged)" or "rush (low HP)",
+                tostring(kinp.name), kinp.hp_max > 0 and 100 * kinp.hp / kinp.hp_max or 0))
+        end
+        phase_of[id] = ph
+        if ph > fight_phase then fight_phase = ph end
+        music.set_phase(MP, fight_phase)
+    end
     local rank, gauge = 0, 0.0
     if testing and not S.test.mfollow then
         rank, gauge = S.test.mrank, S.test.mfill
@@ -286,6 +385,192 @@ local function music_frame(t, v, enabled)
         rank, gauge = cur_view.rank or 0, cur_view.fill or 0.0
     end
     music.update(MP, t, rank, gauge)
+end
+
+-- ------------------------------------------------------------------ bars (B3)
+-- Per frame: read the hunter's values and Wilds' panels into binp, then the model makes the view the d2d callback draws.
+-- `active` = the mod is enabled and bars_on. Off (or the feature failed): Wilds' own bars come back at once and ours fade out.
+-- The Bars test ignores the game and never touches Wilds' panels.
+local binp = {
+    ok = false, on = false, game_shows = true, hp = 0.0, red = 0.0, max = 100.0, max_nom = 100.0,
+    st = 0.0, st_max = 100.0, tough = 0.0, tough_max = 0.0, heat = false, cold = false, danger = false, low_pct = 25,
+}
+local bst = BM and BM.new() or nil
+local bars_was_on = false
+R.bars, R.bars_input = bst, binp   -- for the dev bridge
+
+-- Watchdog (review 2026-12-13): Wilds' bars are hidden only while ours are really being drawn. The d2d callback counts
+-- each pass that drew the bars without an error (or had nothing to draw); if that count stops moving for DRAW_GRACE_S (no
+-- d2d plugin, a failed image init, a draw that keeps throwing), Wilds' own bars come back. In seconds, not frames: d2d
+-- redraws at most max_update_rate times a second (60 by default), so at a high fps several game frames pass per draw.
+R.bars_drawn = 0
+local DRAW_GRACE_S = 0.25
+local drawn_seen, drawn_t = -1, -1000.0
+local function drawing_live(t)
+    if R.bars_drawn ~= drawn_seen then drawn_seen, drawn_t = R.bars_drawn, t end
+    return HB ~= nil and R.bars_drawn > 0 and t - drawn_t <= DRAW_GRACE_S
+end
+
+local function bars_frame(t, active)
+    if not bst or not BG then return end
+    local v = S.v
+    if active and not bars_was_on then pcall(BG.retry) end   -- turned on again: try again after a failure
+    bars_was_on = active
+    binp.low_pct = v.bars_low_hp
+    local live = drawing_live(t)
+    if active and S.test.bars then
+        BM.test_inputs(binp, t)
+        binp.on = true
+    elseif active and not BG.failed then
+        binp.on = true
+        BG.read(binp, game.hunter, game.addr)
+        if binp.ok then
+            BG.panels(binp, live)
+            if not live and BG.hidden then pcall(BG.restore) end      -- ours aren't drawing: never leave the player without bars
+        else
+            binp.game_shows = false
+            if BG.hidden then pcall(BG.restore) end   -- no hunter (loading, a cart): the game's own bars are not ours to hide
+        end
+    else
+        binp.on, binp.ok = false, false
+        if BG.hidden then pcall(BG.restore) end
+        if active and BG.failed and not R.bars_failed_logged then
+            R.bars_failed_logged = true
+            elog("bars: feature disabled after repeated failures (" .. tostring(BG.err) .. "); Wilds' bars restored")
+        end
+    end
+    BM.update(bst, binp, t)
+end
+
+local function bars_safe(t, active)
+    local ok, err = pcall(bars_frame, t, active)
+    if not ok then
+        game.warn_once("bars", "bars failed: " .. tostring(err))
+        if BG and BG.hidden then pcall(BG.restore) end
+    end
+end
+
+-- ------------------------------------------------------------------ party bars (B3 add-on, docs\spec-b3-party.md)
+-- Per frame: party_game reads up to 4 member rows into pin[i] (which are the models' input tables), one bars_model state per
+-- row makes its view, and the d2d callback draws them after the player's bars. Wilds' party gauges are hidden only while the
+-- d2d callback has drawn the party bars within DRAW_GRACE_S (own counter, same rule as the player's bars).
+local PARTY_ROWS = 4
+local pin, pst, pkey = {}, {}, {}
+for i = 1, PARTY_ROWS do
+    pin[i] = {
+        ok = false, on = false, game_shows = true, shown = false, hp = 0.0, red = 0.0, max = 100.0, max_nom = 100.0,
+        st = 100.0, st_max = 100.0, tough = 0.0, tough_max = 0.0, heat = false, cold = false, danger = false, low_pct = 25,
+        x = 0.0, y = 0.0, key = nil,
+    }
+    pst[i] = BM and BM.new() or nil
+end
+local party_was_on = false
+R.party, R.party_input = pst, pin    -- for the dev bridge
+R.party_drawn = 0
+local pdrawn_seen, pdrawn_t = -1, -1000.0
+local function party_drawing_live(t)
+    if R.party_drawn ~= pdrawn_seen then pdrawn_seen, pdrawn_t = R.party_drawn, t end
+    return HB ~= nil and R.party_drawn > 0 and t - pdrawn_t <= DRAW_GRACE_S
+end
+
+local function party_frame(t, active)
+    if not (BM and PG and HB and pst[1]) then return end
+    if active and not party_was_on then pcall(PG.retry) end   -- turned on again: try again after a failure
+    party_was_on = active
+    if active and not PG.failed then
+        PG.read(pin)
+        local low = S.v.bars_low_hp
+        for i = 1, PARTY_ROWS do
+            local p = pin[i]
+            if p.key ~= pkey[i] then BM.forget(pst[i]); pkey[i] = p.key end   -- another hunter in this row: no hit from the jump
+            p.on, p.game_shows, p.low_pct = true, p.shown, low
+        end
+        if party_drawing_live(t) then PG.hide(true) else PG.restore() end
+    else
+        for i = 1, PARTY_ROWS do pin[i].on, pin[i].ok = false, false end
+        PG.restore()
+        if active and PG.failed and not R.party_failed_logged then
+            R.party_failed_logged = true
+            elog("party bars: feature disabled after repeated failures (" .. tostring(PG.err) .. "); Wilds' gauges restored")
+        end
+    end
+    for i = 1, PARTY_ROWS do BM.update(pst[i], pin[i], t) end
+end
+
+local function party_safe(t, active)
+    local ok, err = pcall(party_frame, t, active)
+    if not ok then
+        game.warn_once("party", "party bars failed: " .. tostring(err))
+        if PG then pcall(PG.restore) end
+        for i = 1, PARTY_ROWS do if pst[i] then pst[i].view.visible = false end end
+    end
+end
+
+-- ------------------------------------------------------------------ monster bar (B3 part 2)
+-- Per frame: boss_game picks the monster and reads it into kinp, then boss_model makes the view the d2d callback draws.
+-- The bar hides whenever Wilds hides its HUD (part 1's rule, BG's shows()): bars_frame has just read it when the bars are
+-- live, otherwise we ask BG.panels ourselves (hide = false: never touches Wilds' panels).
+-- (kinp, the monster's input, is declared above music_frame, which reads it for Silver Bullet's phases)
+local pinp = { game_shows = true }
+local kst = KM and KM.new() or nil
+local boss_was_on = false
+local last_boss_hit_t = -100.0
+R.boss, R.boss_input = kst, kinp
+
+-- read_only: the bar is off but the music follows the monster (Silver Bullet): read it without drawing
+local function boss_frame(t, active, read_only)
+    if not kst or not KG then return end
+    if (active or read_only) and not boss_was_on then pcall(KG.retry) end
+    boss_was_on = active or read_only
+    if active and S.test.boss then
+        KM.test_inputs(kinp, t)
+        kinp.on = true
+    elseif read_only and not active and not KG.failed then
+        kinp.on = false
+        if game.boss_hit and game.boss_hit_t ~= last_boss_hit_t then
+            last_boss_hit_t = game.boss_hit_t
+            KG.note_hit(game.boss_hit, last_boss_hit_t)
+        end
+        KG.read(kinp, t)
+    elseif active and not KG.failed then
+        kinp.on = true
+        local bars_live = S.v.bars_on and BG and not S.test.bars and not BG.failed and binp.ok
+        if bars_live then
+            kinp.game_shows = binp.game_shows
+        elseif BG then
+            pcall(BG.panels, pinp, false)
+            kinp.game_shows = pinp.game_shows ~= false
+        else
+            kinp.game_shows = true
+        end
+        if game.boss_hit and game.boss_hit_t ~= last_boss_hit_t then
+            last_boss_hit_t = game.boss_hit_t
+            KG.note_hit(game.boss_hit, last_boss_hit_t)
+        end
+        KG.read(kinp, t)
+    else
+        kinp.on, kinp.ok = false, false
+        if active and KG.failed and not R.boss_failed_logged then
+            R.boss_failed_logged = true
+            elog("monster bar: feature disabled after repeated failures (" .. tostring(KG.err) .. ")")
+        end
+    end
+    KM.update(kst, kinp, t)
+end
+
+local function boss_safe(t, active, read_only)
+    local ok, err = pcall(boss_frame, t, active, read_only)
+    if not ok then game.warn_once("boss", "monster bar failed: " .. tostring(err)) end
+end
+
+local wh_cache = { t = -100.0, v = false }
+local function wildshud_warning()
+    local now = game.now()
+    if now - wh_cache.t > 3.0 then
+        wh_cache.t = now
+        wh_cache.v = KG and KG.wildshud_on() or false
+    end
+    return wh_cache.v
 end
 
 -- ------------------------------------------------------------------ frame
@@ -303,9 +588,13 @@ local function frame()
     local v = S.v
     if R.rules ~= v.rules then rebuild() end
     if not v.enabled or not R.core then
+        game.multihit = nil
         if T.active then turbo.update(T, game.hunter, false, 1.0) end
         cur_view = nil
         pend.n = 0
+        bars_safe(t, false)   -- the mod is off: Wilds' own bars come back
+        party_safe(t, false)
+        boss_safe(t, false)
         audio_fx(t, false)
         local okm, errm = pcall(music_frame, t, v, false)
         if not okm then game.warn_once("music", "music failed: " .. tostring(errm)) end
@@ -313,7 +602,11 @@ local function frame()
     end
     announcer.configure(ann, v.announcer, v.volume, v.drop_lines)
     game.poll(t)
+    bars_safe(t, v.bars_on)
+    party_safe(t, v.party_bars_on)
+    boss_safe(t, v.boss_on, v.music_on and v.music_phase_follow ~= "rank")
     turbo.update(T, game.hunter, v.turbo and game.turbo_allowed(game.others, v.turbo_mp_off), v.turbo_factor)
+    game.multihit = v.multihit_fair and mh_apply or nil
 
     local core, s = R.core, R.s
     local kind = game.reaction
@@ -363,6 +656,21 @@ re.on_frame(function()
     local ok, err = pcall(frame)
     if not ok then
         game.warn_once("frame", "frame failed: " .. tostring(err))
+        -- the views would freeze at their last values: blank ours and give Wilds its bars back (review 2026-12-13)
+        if BG and BG.hidden then pcall(BG.restore) end
+        if PG and PG.hidden then pcall(PG.restore) end
+        for i = 1, PARTY_ROWS do if pst[i] then pst[i].view.visible = false end end
+        if bst then bst.view.visible = false end
+        if kst then kst.view.visible = false end
+    end
+    if FW and S.v.diag_fg_watch ~= false then
+        if not fw_started then
+            fw_started = true
+            local okh, hooked = pcall(FW.init)
+            FW.write(FW_UP:call(nil), "watch started (hook " .. tostring(okh and hooked) .. ")")
+        end
+        local okw, errw = pcall(FW.frame, FW_UP:call(nil), game.action_name)
+        if not okw then game.warn_once("fgwatch", "frame generation watch failed: " .. tostring(errw)); FW = nil end
     end
 end)
 
@@ -374,7 +682,45 @@ if d2d and hud then
             local ok, err = pcall(hud.init)
             if not ok then elog("hud init failed: " .. tostring(err)); hud = nil end
         end
+        if HB and bst then
+            local ok, loaded, missing = pcall(HB.init)
+            if not ok then elog("bars init failed (no bars): " .. tostring(loaded)); HB = nil
+            elseif missing and missing > 0 then
+                elog("bars: " .. missing .. " image(s) missing under reframework\\images\\DevilHunterWilds\\bars (loaded " .. loaded .. ")")
+            end
+        end
+        if KH and kst then
+            local ok, loaded, missing = pcall(KH.init)
+            if not ok then elog("monster bar init failed (no monster bar): " .. tostring(loaded)); KH = nil
+            elseif missing and missing > 0 then
+                elog("monster bar: " .. missing .. " image(s) missing under reframework\\images\\DevilHunterWilds\\bars\\boss (loaded " .. loaded .. ")")
+            end
+        end
     end, function()
+        if KH and kst and kst.view.visible then
+            local ok, err = pcall(KH.draw, kst.view, S.v)
+            if not ok then game.warn_once("boss_draw", "monster bar draw failed: " .. tostring(err)) end
+        end
+        if HB and bst then
+            if bst.view.visible then
+                local ok, err = pcall(HB.draw, bst.view, S.v)
+                if ok then R.bars_drawn = R.bars_drawn + 1
+                else game.warn_once("bars_draw", "bars draw failed: " .. tostring(err)) end
+            else
+                R.bars_drawn = R.bars_drawn + 1      -- nothing to draw is still a working draw path
+            end
+        end
+        if HB and pst[1] then
+            local any = false
+            for i = 1, PARTY_ROWS do if pst[i].view.visible then any = true end end
+            if any then
+                local ok, err = pcall(HB.draw_party, pst, pin, PARTY_ROWS, S.v)
+                if ok then R.party_drawn = R.party_drawn + 1
+                else game.warn_once("party_draw", "party bars draw failed: " .. tostring(err)) end
+            else
+                R.party_drawn = R.party_drawn + 1    -- nothing to draw is still a working draw path
+            end
+        end
         if not hud or not cur_view or not S.v.hud_show then pend.n = 0; return end
         local ok, err = pcall(hud.draw, cur_view, pend, S.v)
         if not ok then game.warn_once("hud", "hud draw failed: " .. tostring(err)) end
@@ -388,6 +734,30 @@ end
 local L = { rank = 0, fill = 0.0, skill = 0.0, mp = 0.0, conc = 0.0 }
 local ui = {
     live = L,
+    bars_status = function()
+        if not BM or not BG or not HB then return "Bars: not loaded (see the REFramework log)." end
+        local loaded, missing = HB.counts()
+        local v = bst.view
+        return string.format("Bars: %s%s. Images %d loaded, %d missing. Draws %d. Hunter %s, Wilds' bars %s.",
+            S.test.bars and "test" or (v.visible and "showing" or "hidden"), BG.failed and " (failed, see log)" or "",
+            loaded, missing, HB.draws, binp.ok and "read" or "not read", BG.hidden and "hidden" or "shown")
+    end,
+    boss_status = function()
+        if not KM or not KG or not KH then return "Monster bar: not loaded (see the REFramework log)." end
+        local loaded, missing = KH.counts()
+        local v = kst.view
+        return string.format("Monster bar: %s%s. Monster: %s. Images %d loaded, %d missing. Draws %d.",
+            S.test.boss and "test" or (v.visible and "showing" or "hidden"), KG.failed and " (failed, see log)" or "",
+            S.test.boss and "test" or KG.status(), loaded, missing, KH.draws)
+    end,
+    party_status = function()
+        if not BM or not PG or not HB then return "Party bars: not loaded (see the REFramework log)." end
+        local shown = 0
+        for i = 1, PARTY_ROWS do if pst[i].view.visible then shown = shown + 1 end end
+        return string.format("Party bars: %d member(s) read, %d showing%s. Wilds' gauges %s.",
+            PG.rows, shown, PG.failed and " (failed, see log)" or "", PG.hidden and "hidden" or "shown")
+    end,
+    boss_wilds_warning = wildshud_warning,
     reload_tuning = function()
         local was = S.v.rules
         R.rules = nil          -- forces a rebuild with the re-read tune.json on the next frame
@@ -406,7 +776,13 @@ if MP then
         known = music.KNOWN_COUNT,
         list = function() return MP.lib.list end,
         status = function() return music.status(MP) end,
-        start = function() music.test_start(MP) end,
+        warn = function()
+            if audio_old then
+                return "Warning: DevilHunterWildsAudio.dll is older than 1.2.1, so music and announcer play at half level.\n"
+                    .. "Replace it with the one from this release (with the game closed)."
+            end
+        end,
+        start =function() music.test_start(MP) end,
         stop = function() music.test_stop(MP) end,
         stop_now = function() music.stop_all(MP, 0.3) end,
     }
@@ -420,6 +796,12 @@ re.on_draw_ui(function()
     L.weapon = game.weapon_key and game.rec and game.weapon_key(game.rec.weapon) or "?"
     L.action, L.reaction, L.alive = game.action_name, game.reaction, game.alive
     L.penalty, L.taken, L.turbo_writes, L.others = penalty_text, took_total, T.writes, game.others
+    L.mh_credits, L.mh_last = MH and MH.stats.credits or 0, MH and MH.stats.last or 0.0
+    if sc then
+        local n = sc.bonus_n
+        L.bonus_evade, L.bonus_guard, L.bonus_counter, L.bonus_offset = n.evade or 0, n.guard or 0, n.counter or 0, n.offset or 0
+        L.bonus_clash = n.clash or 0
+    end
     L.sound = ann.name .. " " .. ann.nloaded .. " files, played " .. ann.played
     L.error = ann.err ~= "" and ann.err or (T.failed and T.err or "")
     if not R.core then L.error = "no rules core loaded (see the REFramework log)" end
@@ -428,6 +810,9 @@ re.on_draw_ui(function()
 end)
 
 re.on_script_reset(function()
+    if KG then pcall(KG.reset) end
+    if BG then pcall(BG.restore) end            -- give Wilds its health and stamina bars back
+    if PG then pcall(PG.restore) end            -- and its party gauges
     if MP then pcall(music.shutdown, MP) end   -- stops and unloads every music stream
     pcall(game.battle_music_silence, false)    -- mid-fight: give Wilds its battle music back
     -- put the hunter's speed back when the scripts reload with Turbo running

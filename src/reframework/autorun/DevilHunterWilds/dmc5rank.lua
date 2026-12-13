@@ -69,6 +69,7 @@ function M.new(tune)
     for i = 1, MAX_TIMERS do s.timers[i] = { key = false, left = 0.0 } end
     for i = 1, EVENT_POOL do s.ev[i] = { type = "", from = 0, to = 0, cause = "" } end
     s.outv.power = 0
+    s.total = 0.0   -- every point ever added (replays and tests compare it; never reset)
     reset_fields(s)
     return s
 end
@@ -109,11 +110,13 @@ end
 -- ------------------------------------------------------------------ points
 
 -- Add points to the current gauge; overflow carries into the next rank (several rank-ups possible); SSS caps.
-local function add_points(s, points)
+-- no_grace: companion hits (score.lua COMPANION) add points without holding off the drain.
+local function add_points(s, points, no_grace)
     if points <= 0 then return end
     local tune = s.tune
+    s.total = (s.total or 0.0) + points
     s.caution_on, s.caution_t = false, 0.0  -- any gain cancels the countdown
-    s.grace_left = tune.grace_after_hit_s
+    if not no_grace then s.grace_left = tune.grace_after_hit_s end
     s.linger = tune.hud_linger_s
     local gauge = s.gauge + points
     local r = s.rank
@@ -148,11 +151,14 @@ local function timer_remove(s, i)  -- swap-remove; the slot tables are reused
     s.ntimers = n - 1
 end
 
--- move = { key =, heavy = bool, use_gain = bool, points_scale = number|nil }
+-- move = { key =, heavy = bool, use_gain = bool, points_scale = number|nil, repeat_mult = number|nil }
 -- The first hit of a move key starts its timer (move_timer_s x the rank's repeat magnitude) and scores in full with
--- the first meter gain; a hit while the timer runs scores x repeat_mult and removes the timer.
+-- the first meter gain; a hit while the timer runs scores x repeat_mult and removes the timer. move.repeat_mult (score.lua
+-- REPEAT_MULT, per weapon) replaces tune.repeat_mult for this hit and the upgrade / extras / big hit that follow it.
 function M.hit(s, move)
     local tune = s.tune
+    local rm = move.repeat_mult or tune.repeat_mult
+    s.last_rm = rm
     local heavy = move.heavy and true or false
     local key = move.key
     local scale = move.points_scale or 1.0
@@ -162,7 +168,7 @@ function M.hit(s, move)
     s.last_heavy, s.last_key, s.last_repeat = heavy, key, i ~= nil
     if i then
         timer_remove(s, i)
-        s.last_points = base * tune.repeat_mult
+        s.last_points = base * rm
         add_points(s, s.last_points)
         s.grace_left = tune.grace_after_hit_s  -- a repeat hit that scores nothing still counts as a hit
         s.linger = tune.hud_linger_s
@@ -187,24 +193,29 @@ function M.hit(s, move)
     M.add_meters(s, meter, meter, 0.0)
 end
 
--- the move instance became heavy after its first hit: add the difference (scaled) once
+-- the move instance became heavy after its first hit: add the difference (scaled) once, x repeat_mult if the move was
+-- a repeat (the user, 2026-12-13: a repeated move that turned heavy by MV paid the full difference, 2.8x a repeated
+-- named heavy; same cut as extra_hit and big_hit now)
 function M.upgrade(s, move)
     local tune = s.tune
     local d = (tune.pts_heavy - tune.pts_light) * (move and move.points_scale or 1.0)
+    if s.last_repeat then d = d * (s.last_rm or tune.repeat_mult) end
     s.last_heavy = true
     s.last_points = s.last_points + d
     add_points(s, d)
 end
 
 -- a further hit of the same move instance (multi-hit): pts_extra (scaled), x repeat_mult if the instance itself was a
--- repeat; no meters, no move timer. Counts as a hit for the drain grace.
+-- repeat (or x move.extra_repeat_mult when score.lua's per-weapon MULTI sets it); no meters, no move timer. Counts as a
+-- hit for the drain grace.
 function M.extra_hit(s, move)
     local tune = s.tune
     local pts = tune.pts_extra * (move and move.points_scale or 1.0)
-    if s.last_repeat then pts = pts * tune.repeat_mult end
+    if s.last_repeat then pts = pts * (move and move.extra_repeat_mult or s.last_rm or tune.repeat_mult) end
     s.last_points = s.last_points + pts
-    add_points(s, pts)
-    s.grace_left = tune.grace_after_hit_s
+    local ng = move and move.no_grace
+    add_points(s, pts, ng)
+    if not ng then s.grace_left = tune.grace_after_hit_s end  -- companion hits: no grace
     s.linger = tune.hud_linger_s
 end
 
@@ -212,11 +223,20 @@ end
 function M.big_hit(s, move)
     local tune = s.tune
     local pts = tune.pts_heavy * (move and move.points_scale or 1.0)
-    if s.last_repeat then pts = pts * tune.repeat_mult end
+    if s.last_repeat then pts = pts * (s.last_rm or tune.repeat_mult) end
     s.last_points = s.last_points + pts
     add_points(s, pts)
     s.grace_left = tune.grace_after_hit_s
     s.linger = tune.hud_linger_s
+end
+
+-- a skill bonus (score.lua BONUS: perfect evade, perfect guard, offset; DMC5's evade / block / parry bonuses): flat
+-- points, no move timer, no meters; holds off the drain like a hit
+function M.bonus(s, pts)
+    if type(pts) ~= "number" or pts <= 0 then return end
+    add_points(s, pts)
+    s.grace_left = s.tune.grace_after_hit_s
+    s.linger = s.tune.hud_linger_s
 end
 
 -- entering a move: use_gain moves give MP +1 and skill +1

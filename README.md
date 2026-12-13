@@ -63,10 +63,11 @@ the source code only, so it has none of the images or sounds taken from DMC5.
 - `DevilHunterWildsAudio.dll`. It comes with the release, and the source is in `native\`. Only replace it while the
   game is closed.
 
-## Tip: a smoother HUD
-By default the d2d plugin only redraws 60 times a second, so above 60 fps the HUD updates every other frame. To fix
-that, close the game, open `reframework\data\reframework-d2d.json` and change `max_update_rate` from 60 to your
-monitor's refresh rate (144 or 240, for example).
+## A note on the d2d redraw limit
+By default the d2d plugin only redraws 60 times a second, so above 60 fps the HUD would update every other frame.
+The mod lifts that limit for you as long as it's still at the default, and you can turn that off under HUD > Redraw
+the HUD every frame. The limit is shared, so any other d2d mods you have will redraw every frame too. If you've set
+the d2d plugin's Max Update Rate yourself to anything other than 60, the mod leaves your value alone.
 
 ## Optional: the monster name font
 The monster's name above the boss bar is designed for the Cinzel font. It's free on

@@ -1362,6 +1362,39 @@ case("bars watchdog: Wilds' bars are hidden only while ours really draw; a broke
     check(not FBG.hidden, "off: not hidden")
 end)
 
+case("hud_full_rate: lifts the d2d plugin's redraw limit every frame while on, leaves it alone when off", function()
+    local S = R.settings
+    local rates = {}
+    -- the fake d2d: its script's slider value (cfg) is re-applied in every draw; our setter writes the live rate
+    local D = { cfg = 60, live = 60 }
+    local function frames(n)
+        for _ = 1, n do
+            now_t = now_t + 1 / 60; for _, f in ipairs(frame_fns) do f() end
+            D.live = D.cfg                       -- the d2d script's draw puts its own value back
+        end
+    end
+    d2d.detail = { set_max_updaterate = function(r) rates[#rates + 1] = r; D.live = r end,
+        get_max_updaterate = function() return D.live end }
+    S.v.hud_full_rate = true
+    frames(3)
+    eq(#rates, 3, "default 60: lifted once per frame"); eq(rates[3], 1000, "to 1000 (every frame)")
+    D.cfg, D.live = 240, 240; frames(3)        -- (the slider moved; the d2d draw applied it)
+    eq(#rates, 3, "the player raised it to 240: left alone"); eq(R.d2d_rate, 240, "the player's value is read live")
+    D.cfg, D.live = 30, 30; frames(3)
+    eq(#rates, 3, "the player lowered it to 30: left alone")
+    D.cfg, D.live = 60, 60; frames(2)
+    eq(#rates, 5, "back at the default: lifted again")
+    S.v.hud_full_rate = false
+    frames(3)
+    eq(#rates, 5, "off: never set")
+    d2d.detail = { set_max_updaterate = function() error("old d2d build") end, get_max_updaterate = function() return 60 end }
+    S.v.hud_full_rate = true
+    for _ = 1, 2 do now_t = now_t + 1 / 60; for _, f in ipairs(frame_fns) do f() end end
+    d2d.detail = nil
+    for _ = 1, 2 do now_t = now_t + 1 / 60; for _, f in ipairs(frame_fns) do f() end end
+    check(true, "a throwing or missing setter is harmless")
+end)
+
 case("party bars watchdog: Wilds' gauges are hidden only while ours draw; setting off, a failure and a broken frame() give them back", function()
     local S = R.settings
     local function frames_only(n)

@@ -454,6 +454,9 @@ end
 -- Per frame: party_game reads up to 4 member rows into pin[i] (which are the models' input tables), one bars_model state per
 -- row makes its view, and the d2d callback draws them after the player's bars. Wilds' party gauges are hidden only while the
 -- d2d callback has drawn the party bars within DRAW_GRACE_S (own counter, same rule as the player's bars).
+local HUD_FULL_RATE = 1000    -- d2d max_update_rate while hud_full_rate is on: in effect, every frame
+local D2D_DEFAULT_RATE = 60   -- the d2d plugin's default; only this is lifted (any other value is the player's choice)
+local d2d_rate = nil          -- the d2d script's own Max Update Rate, as last read
 local PARTY_ROWS = 4
 local pin, pst, pkey = {}, {}, {}
 for i = 1, PARTY_ROWS do
@@ -602,6 +605,21 @@ local function frame()
     end
     announcer.configure(ann, v.announcer, v.volume, v.drop_lines)
     game.poll(t)
+    -- d2d redraws at most max_update_rate times a second (60 unless the player raised it in reframework-d2d.json), so above
+    -- 60 fps the HUD only moved every other frame. The d2d script resets the rate inside its own draw, i.e. after the
+    -- plugin's rate check, so setting it here every frame wins at the next check (the user's ask 2026-12-14: make the
+    -- README's "smoother HUD" tip automatic). Off: we stop setting it and the d2d script's own value is back at its next draw.
+    -- The limit is shared by every d2d mod, so only the default 60 is lifted: the d2d script re-applies its slider value in
+    -- every draw, so reading it here sees the player's choice live, and any other value (raised or lowered) is left alone.
+    if v.hud_full_rate then
+        local det = d2d and d2d.detail
+        if det and det.set_max_updaterate and det.get_max_updaterate then
+            local ok, cur = pcall(det.get_max_updaterate)
+            if ok and type(cur) == "number" and cur ~= HUD_FULL_RATE then d2d_rate = cur end
+            if d2d_rate and math.abs(d2d_rate - D2D_DEFAULT_RATE) < 0.5 then pcall(det.set_max_updaterate, HUD_FULL_RATE) end
+        end
+    end
+    R.d2d_rate = d2d_rate
     bars_safe(t, v.bars_on)
     party_safe(t, v.party_bars_on)
     boss_safe(t, v.boss_on, v.music_on and v.music_phase_follow ~= "rank")

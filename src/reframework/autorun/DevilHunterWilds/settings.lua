@@ -10,6 +10,7 @@ M.DEFAULTS = {
     rules = "dmc5",          -- "dmc5" | "mhgu"
     penalty = "every_hit",   -- "every_hit" (DMC5: any damaging hit) | "knockdown_caught" (only knockdown / caught)
     hud_show = true, hud_x = 90.0, hud_y = 34.0, hud_scale = 1.0, hud_effects = true,
+    hud_full_rate = true,          -- redraw the d2d HUD every frame (overrides the d2d plugin's Max Update Rate)
     hud_caution_halo = false, -- DMC5's salmon warning pulse behind the letter (the user: too distracting, off by default)
     hud_fx_audio = true,     -- the HUD rings follow the game's own audio (needs DevilHunterWildsAudio.dll 1.1.0+)
     announcer = "dante",     -- "off" | "default" | "dante" | "nico" | "morrison"
@@ -321,6 +322,7 @@ function M.draw_menu(S, ui)
         row_check(S, "hud_effects", "Effects behind the rank", "The glow, waveform and rings behind the rank letter, as in DMC5. Turn off for a cleaner look or a little less drawing.")
         row_check(S, "hud_caution_halo", "Warning halo", "DMC5's pink pulse behind the letter while a rank is about to drop. Off by default: the letter's warning look and the dissolve already show it.")
         row_check(S, "hud_fx_audio", "Rings follow the game's audio", "The rings react to the game's own sound (sound effects and music of Monster Hunter Wilds only, not other programs), as the DMC5 rings react to its soundtrack. Uses a loopback capture of this process through DevilHunterWildsAudio.dll; if it is not available the rings fall back to reacting to your hits. The state is shown in the REFramework log.")
+        row_check(S, "hud_full_rate", "Redraw the HUD every frame", "The d2d plugin redraws at most 60 times a second by default, so above 60 fps the HUD only moves every other frame. While this is on and the d2d plugin's Max Update Rate is still at its default of 60, Devil Hunter - Wilds lifts that limit. The limit is shared, so other d2d mods redraw every frame too, which costs a little performance. If you set the d2d plugin's Max Update Rate yourself (anything but 60), your value is used.")
         row_float(S, "hud_scale", "Scale", 0.3, 3.0, "%.2f", "Size of the rank. 1.00 is the DMC5 look at 1440p; it follows the screen height.")
         local c, i = imgui.combo("HUD test", S.test.mode + 1, TEST_LABELS)
         if c then S.test.mode = i - 1 end

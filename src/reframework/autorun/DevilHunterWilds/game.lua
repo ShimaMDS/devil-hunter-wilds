@@ -387,6 +387,24 @@ function M.init(callbacks)
     M.hooks_ok = a and b
     hook(sdk.find_type_definition("app.cHunterSkill"), "damageMikiriSuccess", on_mikiri_hook)  -- optional: bonuses only
     hook(sdk.find_type_definition("app.cHunterWeaponHandlingBase"), "onParrySuccess", on_parry_success_hook)
+    -- A weapon handler that declares its own onParrySuccess replaces the base one, so the base hook never sees it:
+    -- the Heavy Bowgun's (cHunterWp12Handling) does, and its won Wyverncounter paid nothing (2026-12-14). Hook every
+    -- override too; if an override also calls the base, the offset bonus window (1 s) pays once.
+    M.parry_overrides = {}
+    for i = 0, 13 do
+        local ok, err = pcall(function()
+            local td = sdk.find_type_definition(string.format("app.cHunterWp%02dHandling", i))
+            if not (td and td.get_methods) then return end
+            for _, m in ipairs(td:get_methods() or {}) do
+                if m:get_name() == "onParrySuccess" and m:get_declaring_type() == td then
+                    sdk.hook(m, on_parry_success_hook, nil)
+                    M.parry_overrides[#M.parry_overrides + 1] = i
+                end
+            end
+        end)
+        if not ok then warn_once("parry_override", "onParrySuccess override hook failed: " .. tostring(err)) end
+    end
+    if log and log.info then log.info("[DHW] onParrySuccess overrides hooked: Wp" .. table.concat(M.parry_overrides, ", Wp")) end
 end
 
 local function poll_action()

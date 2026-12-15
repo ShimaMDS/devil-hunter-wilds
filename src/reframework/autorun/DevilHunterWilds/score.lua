@@ -144,8 +144,12 @@ M.REPEAT_MULT = { Bow = 0.5, HBG = 0.5, LBG = 0.5, Lance = 0.35 }
 --   won the clash (GS Offset Rising Slash seen 2026-12-13; other weapons' offsets expected through the same call).
 -- BONUS_GAP_S: one bonus per group per this many seconds (a dodge can chain into a second just-dodge action; evade and
 -- counter share a group, so a perfect evade that also reaches damageMikiriSuccess pays once).
-M.BONUS_PTS = { evade = 300, guard = 300, counter = 300, offset = 300, clash = 300 }
-M.BONUS_GROUP = { evade = "dodge", counter = "dodge", guard = "guard", offset = "offset", clash = "clash" }
+--   guardpoint (+150, DMC5's close-evade value; the user, 2026-12-14: "have it pay"): Lance Charge Counter that takes
+--   the hit on the charge (cFinishCounterToGuardPoint_*), the lenient counter next to the perfect release's +300.
+--   Shares the guard window, so a perfect guard into it within the gap pays once.
+M.BONUS_PTS = { evade = 300, guard = 300, counter = 300, offset = 300, clash = 300, guardpoint = 150 }
+M.BONUS_GROUP = { evade = "dodge", counter = "dodge", guard = "guard", offset = "offset", clash = "clash",
+    guardpoint = "guard" }
 M.BONUS_GAP_S = 1.0
 M.BONUS_ACTIONS = {
     ["Wp02Action.cJustDodge"] = "evade", ["Wp02Action.cJustDodgeFront"] = "evade", ["Wp02Action.cJustDodgeBack"] = "evade",
@@ -153,7 +157,43 @@ M.BONUS_ACTIONS = {
     ["Wp11Action.cJustDodge"] = "evade",
 }
 M.BONUS_SUFFIX = { ["%.cGuardReaction_Tech$"] = "guard", ["%.cGuardReaction_TechMiddle$"] = "guard",
-    ["%.cBlockFinish$"] = "clash" }
+    ["%.cBlockFinish$"] = "clash", ["%.cSwordCounterSlashSuccess$"] = "counter",
+    ["%.cFinishCounterToGuardPoint_"] = "guardpoint" }
+-- Counters that take the hit (Switch Axe sword-mode Counter Rising Slash, 2026-12-14, a Nexus comment: "does the
+-- Switch-axe Counter not get a bonus?"): the hunter is hit (reduced damage) and the game enters the success action, so
+-- damageMikiriSuccess never fires and the absorbed hit cost two ranks. The success action pays "counter" (BONUS_SUFFIX
+-- above) and the main loop forgives a damaging hit taken in the stance when the success follows (COUNTER_GRACE_S).
+-- Names from the exe's strings (cSwordCounterSlash / cSwordCounterSlashSuccess; Wp08 by the SA's cSword* naming),
+-- matched by suffix so the namespace can't miss. Not yet seen in game.
+M.COUNTER_STANCE = { "%.cSwordCounterSlash$", "%.cSwordCounterSlashSuccess$" }
+M.COUNTER_SUCCESS = "%.cSwordCounterSlashSuccess$"
+M.COUNTER_GRACE_S = 0.6
+-- Blocked hits are free (the user, 2026-12-14: "make blocked hits free if chip damage drops rank"; DMC5's block costs
+-- no style). A block's chip damage is a contact + HP drop, which counted as a damaging hit. probe.log, every contact
+-- taken while guarding: the next action was a guard reaction (cGuardReaction_Tech 34, _Small 7, _Large 7, _Block 2) or
+-- the guard went on, except 7 times when the guard failed and a damage reaction followed (cDamageSmashBack,
+-- cDamageSlipFront, cDamageSmall...). So: a damaging hit in a guard action (or within BLOCK_HOLD_S of a guard reaction
+-- starting) is held BLOCK_HOLD_S; a cDamage* action in that time pays it, otherwise it is forgiven. Shared names on
+-- every guarding weapon (GS, SnS, Lance, GL, CB, HBG); Lance Power Guard is cSuperGuard*.
+-- Lance (in game 2026-12-14): the Charge Counter stance cFinishStingerChargeSP_01 is a guard point. A hit on it
+-- becomes cFinishCounterToGuardPoint_<size>_<Stab|StabUp|Guard> 8 ms after the contact (12 of 12): blocked, free, no
+-- bonus. The perfectly timed release (cFinishCounterStinger, no contact) already pays "counter" via
+-- damageMikiriSuccess (3 of 3). Power Guard: a blocked hit is cGuardReaction_PowerGuard.
+M.GUARD_ACTIONS = { "%.cGuard$", "%.cGuardWalk$", "%.cGuardReaction_", "%.cSuperGuard",
+    "%.cFinishStingerChargeSP", "%.cFinishCounterToGuardPoint_" }
+M.GUARD_REACTION = "%.cGuardReaction_"
+M.DAMAGE_REACTION = "%.cDamage"
+M.BLOCK_HOLD_S = 0.3
+function M.is_guarding(name)
+    if type(name) ~= "string" then return false end
+    for _, p in ipairs(M.GUARD_ACTIONS) do if name:find(p) then return true end end
+    return false
+end
+function M.is_counter_stance(name)
+    if type(name) ~= "string" then return false end
+    for _, p in ipairs(M.COUNTER_STANCE) do if name:find(p) then return true end end
+    return false
+end
 -- Big hits (the user, 2026-12-09, after a Great Sword hunt that never passed B: "that needs to be tuned"). A melee move
 -- instance whose biggest SINGLE hit reaches BIG_X x the weapon's heavy threshold earns a bonus of BIG_PER x the core's
 -- heavy points for every threshold multiple above the first, up to BIG_MAX multiples (through core.big_hit). GS charged

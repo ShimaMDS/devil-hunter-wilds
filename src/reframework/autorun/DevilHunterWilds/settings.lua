@@ -375,9 +375,9 @@ function M.draw_menu(S, ui)
         "Attacks that hit many times while they touch (Charge Blade saw and spin, pierce shots, Bow arrows) lose up to about one hit at lower frame rates, because the game checks contact once per frame. This gives every frame rate the hit count of 240 fps on average. The game still decides every hit and its limits. Below about 33 fps a few hits are still lost (at most one per frame).")
     if ui and ui.live then
         imgui.text(string.format("Fair multi-hits: %d credited, last %.2f frames", ui.live.mh_credits or 0, ui.live.mh_last or 0))
-        imgui.text(string.format("Skill bonuses: %d perfect evades, %d perfect guards, %d counters, %d offsets, %d clashes",
+        imgui.text(string.format("Skill bonuses: %d perfect evades, %d perfect guards, %d counters, %d offsets, %d clashes, %d guard points",
             ui.live.bonus_evade or 0, ui.live.bonus_guard or 0, ui.live.bonus_counter or 0, ui.live.bonus_offset or 0,
-            ui.live.bonus_clash or 0))
+            ui.live.bonus_clash or 0, ui.live.bonus_guardpoint or 0))
     end
     row_check(S, "diag_fg_watch", "Log frame generation (diagnostic)",
         "Writes [DHW-FG] lines to the REFramework log when frame generation's state changes, around loads and fast travel, and when frames stall. It's there to find the cause of the rare endless loading screens; it costs next to nothing. The change applies at the next Reset scripts.")

@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "0.1"
+local VERSION = "0.1.1"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -159,6 +159,10 @@ local test_ev = { { type = "rank_up", from = 0, to = 0 } }
 local last_t, penalty_text = nil, "-"
 local took_total = 0
 local charge_hold = { on = false, t = 0.0, scored = 0 }   -- a hit taken while charging, waiting for the trade
+local counter_hold = { on = false, t = 0.0 }   -- a hit taken in a counter stance, waiting for the success action
+local counter_ok_t = -100.0                    -- game.t when the last counter success action began
+local block_hold = { on = false, t = 0.0 }     -- a hit taken while guarding, waiting to see whether the guard failed
+local guard_react_t, damage_react_t = -100.0, -100.0   -- game.t when the last guard / damage reaction action began
 
 local function push_event(e)
     pcall(announcer.on_event, ann, e)
@@ -184,6 +188,11 @@ local function on_hit(rec)
     score.hit(sc, rec, rec.t)
 end
 local function on_action(id, name)
+    if type(name) == "string" then
+        if name:find(score.COUNTER_SUCCESS) then counter_ok_t = game.t end
+        if name:find(score.GUARD_REACTION) then guard_react_t = game.t end
+        if name:find(score.DAMAGE_REACTION) then damage_react_t = game.t end
+    end
     if not S.v.enabled or not R.core then return end
     score.action_changed(sc, id, name, game.t)
 end
@@ -630,6 +639,31 @@ local function frame()
     local kind = game.reaction
     local dmg = game.take_damage()
     if dmg then took_total = took_total + 1 end
+    -- Counter grace (2026-12-14): a counter that takes the hit (SA Counter Rising Slash) is a success, not a penalty.
+    -- A damaging hit in the stance is held until the success action begins (forgiven) or COUNTER_GRACE_S passes (pays).
+    local cgr = score.COUNTER_GRACE_S
+    if dmg and (t - counter_ok_t <= cgr or score.is_counter_stance(game.action_name)) then
+        if t - counter_ok_t <= cgr then dmg = false
+        elseif not counter_hold.on then counter_hold.on, counter_hold.t = true, t; dmg = false
+        else dmg = false end   -- a second hit while one is held: the held one decides for both
+    end
+    if counter_hold.on then
+        if counter_ok_t >= counter_hold.t - cgr then counter_hold.on = false      -- the counter succeeded: forgiven
+        elseif t - counter_hold.t >= cgr then counter_hold.on = false; dmg = true  -- no success: the hit pays now
+        end
+    end
+    -- Blocked hits are free (2026-12-14, score.GUARD_ACTIONS): a damaging hit while guarding (chip damage) is held
+    -- BLOCK_HOLD_S; a damage reaction in that time means the guard failed (pays), otherwise it was blocked (forgiven).
+    local bh = score.BLOCK_HOLD_S
+    if dmg and (score.is_guarding(game.action_name) or t - guard_react_t <= bh) then
+        if not block_hold.on then block_hold.on, block_hold.t = true, t end
+        dmg = false
+    end
+    if block_hold.on then
+        if damage_react_t >= block_hold.t - 0.05 then block_hold.on = false; dmg = true  -- the guard failed: pays
+        elseif t - block_hold.t >= bh then block_hold.on = false                         -- blocked: free
+        end
+    end
     -- Charge grace (the user, 2026-12-09): a damaging hit taken while charging that doesn't knock you out of it is held
     -- for charge_grace_s; landing a scoring hit in that time (the charged attack: a trade) cancels it, otherwise it
     -- pays as usual. A knockdown / caught reaction still pays at once.
@@ -818,7 +852,7 @@ re.on_draw_ui(function()
     if sc then
         local n = sc.bonus_n
         L.bonus_evade, L.bonus_guard, L.bonus_counter, L.bonus_offset = n.evade or 0, n.guard or 0, n.counter or 0, n.offset or 0
-        L.bonus_clash = n.clash or 0
+        L.bonus_clash, L.bonus_guardpoint = n.clash or 0, n.guardpoint or 0
     end
     L.sound = ann.name .. " " .. ann.nloaded .. " files, played " .. ann.played
     L.error = ann.err ~= "" and ann.err or (T.failed and T.err or "")

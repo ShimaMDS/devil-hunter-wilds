@@ -786,11 +786,19 @@ local function make_hit(mv, attack, owner_name, dmg_type)
 end
 
 local function td(name)
-    return {
+    local t = {
         get_full_name = function() return name end,
         get_method = function(_, m) return { name = m } end,
         get_fields = function() return {} end,
     }
+    if name == "app.cHunterWp12Handling" then   -- the Heavy Bowgun declares its own onParrySuccess (seen in game)
+        t.get_methods = function(self) return { { name = "Wp12:onParrySuccess",
+            get_name = function() return "onParrySuccess" end, get_declaring_type = function() return self end } } end
+    elseif name == "app.cHunterWp00Handling" then   -- inherits it: the method's declaring type is the base
+        t.get_methods = function() return { { name = "Wp00:onParrySuccess",
+            get_name = function() return "onParrySuccess" end, get_declaring_type = function() return "base" end } } end
+    end
+    return t
 end
 local master_info = obj({ get_Character = function() return hunter end })
 local pm_stub = obj({ getMasterPlayer = function() return master_info end })  -- created once: the stubs must not allocate
@@ -1009,6 +1017,75 @@ case("main: charge grace: a hit while charging is held 1.5 s; landing an attack 
     charge(); n = n + 1; act(5, n, "app.Wp03Action.cDamageSmashFront"); taken(); step(1)
     eq(rank(), 3, "knocked out of the charge: pays at once")
     n = n + 1; act(3, n, "app.Wp03Action.cSlash1"); step(2)
+end)
+
+case("main: counter grace: a hit in the SA counter stance is forgiven when the success action follows, pays when not", function()
+    local function climb()
+        while R.core.view(R.s).rank < 5 do new_move_hit(80) end
+        return R.core.view(R.s).rank
+    end
+    local function rank() return R.core.view(R.s).rank end
+    local n = 700
+    local function a(name) n = n + 1; act(3, n, name) end
+    local from = climb()
+    a("app.Wp08Action.cSwordCounterSlash"); step(2); taken(); step(1)
+    eq(rank(), from, "held in the stance")
+    a("app.Wp08Action.cSwordCounterSlashSuccess"); step(60)
+    check(rank() >= from, "the success followed: forgiven (and the counter bonus paid)")
+    eq(score.is_counter_stance(game.action_name), true, "still in the success action")
+    from = climb()
+    a("app.Wp08Action.cSwordCounterSlash"); step(2); taken(); step(1)
+    eq(rank(), from, "held")
+    step(45)
+    check(rank() < from, "no success in 0.6 s: the hit pays")
+    from = climb()
+    a("app.Wp08Action.cSwordUSlashRight"); step(2); taken(); step(1)
+    check(rank() < from, "outside the stance: pays at once")
+    a("app.Wp08Action.cSwordVSlash"); step(2)
+end)
+
+case("game: onParrySuccess is also hooked on handlers that override it (HBG), not on ones that inherit it", function()
+    eq(table.concat(game.parry_overrides, ","), "12", "only Wp12 declares its own")
+    check(hooks["Wp12:onParrySuccess"] ~= nil and hooks["Wp00:onParrySuccess"] == nil, "hooks")
+    local wh = obj({ get_Hunter = function() return hunter end })
+    local n0 = R.sc.bonus_n.offset or 0
+    step(120)   -- past any earlier offset's window
+    hooks["Wp12:onParrySuccess"]({ nil, wh, 1 }); step(1)
+    eq(R.sc.bonus_n.offset or 0, n0 + 1, "a won Wyverncounter pays the offset bonus")
+    hooks["onParrySuccess"]({ nil, wh, 1 }); step(1)
+    eq(R.sc.bonus_n.offset or 0, n0 + 1, "the base call from the same offset (if the override calls it): once")
+end)
+
+case("main: blocked hits are free: chip damage while guarding costs nothing unless a damage reaction follows", function()
+    local function climb()
+        while R.core.view(R.s).rank < 5 do new_move_hit(80) end
+        return R.core.view(R.s).rank
+    end
+    local function rank() return R.core.view(R.s).rank end
+    local n = 800
+    local function a(name) n = n + 1; act(3, n, name) end
+    eq(score.is_guarding("app.Wp06Action.cGuard"), true, "guard")
+    eq(score.is_guarding("app.Wp06Action.cSuperGuardLoop"), true, "Lance Power Guard")
+    eq(score.is_guarding("app.Wp06Action.cGuardEnd"), false, "lowering the shield is not a guard")
+    eq(score.is_guarding("app.Wp06Action.cFinishStingerChargeSP_01"), true, "Lance Charge Counter stance (guard point)")
+    eq(score.is_guarding("app.Wp06Action.cFinishCounterToGuardPoint_Small_StabUp"), true, "its absorbed-hit counter")
+    eq(score.is_guarding("app.Wp06Action.cFinishCounterStinger"), false, "the released counter is an attack")
+    eq(score.is_guarding("app.Wp06Action.cStab2"), false, "an attack")
+    local from = climb()
+    a("app.Wp06Action.cGuard"); step(2); taken(); step(1)
+    a("app.Wp06Action.cGuardReaction_Small"); step(30)
+    eq(rank(), from, "blocked (guard reaction): free")
+    a("app.Wp00Action.cGuardReaction_Large"); step(1); taken(); step(30)
+    eq(rank(), from, "chip damage after the guard reaction began: free")
+    a("app.Wp06Action.cGuard"); step(2); taken(); step(30)
+    eq(rank(), from, "chip damage, the guard goes on: free")
+    a("app.Wp06Action.cGuard"); step(2); taken(); step(1)
+    a("app.Wp06Action.cDamageSmall"); step(2)
+    check(rank() < from, "the guard failed (damage reaction): pays")
+    from = climb()
+    a("app.Wp06Action.cStab2"); step(2); taken(); step(1)
+    check(rank() < from, "hit while attacking: pays at once")
+    a("app.Wp06Action.cStab3"); step(2)
 end)
 
 case("main: knockdown reaction takes precedence and charges once for the run; 'knockdown and caught only' ignores plain hits", function()

@@ -44,11 +44,13 @@ local function step(t, hunter, enabled, factor)
     end
 end
 
--- Once per frame. hunter: the master character or nil; enabled: setting; factor: setting (clamped to 1.0 .. 1.3 here).
-function M.update(t, hunter, enabled, factor)
+-- Once per frame. hunter: the master character or nil; enabled: setting; factor: setting (clamped to 1.0 .. cap here).
+-- cap: optional, default 1.3 (Turbo alone). Devil Trigger passes its combined factor with a cap of 1.33 (dt_effects.speed).
+function M.update(t, hunter, enabled, factor, cap)
     if t.failed and not enabled then t.failed = false end  -- switching it off and on again retries
     if t.failed or (not enabled and not t.active) then return end  -- off and nothing to restore: no engine call
-    if factor ~= factor or factor < 1.0 then factor = 1.0 elseif factor > 1.3 then factor = 1.3 end
+    cap = cap or 1.3
+    if factor ~= factor or factor < 1.0 then factor = 1.0 elseif factor > cap then factor = cap end
     local ok, err = pcall(step, t, hunter, enabled, factor)  -- no closure: this runs every frame
     if not ok then
         t.failed, t.err = true, tostring(err)

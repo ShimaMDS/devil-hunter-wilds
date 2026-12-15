@@ -174,7 +174,19 @@ local function test_ail(lt, t, other)
     if lt >= 6.0 and lt < 18.0 then TEST_AIL[7].f = lt < 12.0 and 0.5 or 1.0 end -- tranq: two hits, then held
     if lt >= 2.0 and lt < 14.0 then tir.f = min(0.8, (lt - 2.0) / 10.0) end   -- hidden while tired (14-20 s)
 end
-function M.test_inputs(inp, t)
+-- low = true (2026-12-16, the user: "a separate monster bar test thats just the bar at low hp so you can screenshot
+-- it"): a still bar at 18 % HP, capturable (mark at 25 %), full stamina, no hits, no ailments.
+local NO_AIL = {}
+function M.test_inputs(inp, t, low)
+    if low then
+        inp.ok, inp.on, inp.game_shows, inp.dead, inp.has_st = true, true, true, false, true
+        inp.hp_max, inp.st_max, inp.hp, inp.st = 1000.0, 1200.0, 180.0, 1200.0
+        inp.tired, inp.tired_left, inp.tired_len = false, 0.0, 6.0
+        inp.id, inp.name = 3, "Test monster (low HP)"
+        inp.ail = NO_AIL
+        inp.cap_t, inp.cap_on = 0.25, true
+        return inp
+    end
     local lt = t % M.TEST_LOOP_S
     inp.ok, inp.on, inp.game_shows, inp.dead, inp.has_st = true, true, true, false, true
     inp.hp_max, inp.st_max = 1000.0, 1200.0

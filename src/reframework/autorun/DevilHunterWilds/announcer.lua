@@ -153,6 +153,9 @@ local function play_path(a, path)
     return ok and res ~= false
 end
 
+-- the backend helpers, shared with dt_sound.lua (same state table from M.new, same "dhw/<path>" names)
+M.load_file, M.play_path, M.unload_all, M.backend_vol = load_file, play_path, unload_all, backend_vol
+
 -- ev: a core event ({type="rank_up", to=} / {type="rank_down", from=, cause=}). Returns true if a sound started.
 function M.on_event(a, ev)
     if a.name == "off" or a.nloaded == 0 or not a.data then return false end

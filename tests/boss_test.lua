@@ -503,7 +503,7 @@ d2d = {
         N = N + 1
         last[N] = im.path
         rects[N] = rects[N] or {}
-        rects[N][1], rects[N][2], rects[N][3] = x, w, y
+        rects[N][1], rects[N][2], rects[N][3], rects[N][4] = x, w, y, h
     end,
 }
 local HB = require("DevilHunterWilds.hud_boss")
@@ -520,11 +520,11 @@ local function count(pat) local n = 0 for i = 1, N do if last[i]:find(pat) then 
 case("images: every name is loaded once; a missing file is counted and skipped", function()
     local loaded, missing = HB.init()
     eq(missing, 0, "missing")
-    eq(loaded, 4 * (8 + 7 + 64) + 2 + 7, "4 colours x (8 + 7 + 64) + body + edge + 7 ailment icons")
+    eq(loaded, 4 * (8 + 7 + 64) + 2 + 7 + 2, "4 colours x (8 + 7 + 64) + body + edge + 7 ailment icons + 2 capture marks")
     local real = d2d.Image.new
     d2d.Image.new = function() return nil end
     local l2, m2 = HB.init()
-    eq(l2, 0, "none loaded"); eq(m2, 4 * 79 + 2 + 7, "all missing")
+    eq(l2, 0, "none loaded"); eq(m2, 4 * 79 + 2 + 7 + 2, "all missing")
     local st = new_state(); eq(draw(st.view), 0, "nothing drawn without images, no error")
     d2d.Image.new = real
     HB.init()
@@ -554,11 +554,16 @@ case("draw counts: full, a hit, a big chunk, tired, and the worst case within th
     end
     print(("        draws: full %d, hit %d, big chunk %d, tired %d, worst of a sweep %d (budget 40)"):format(full, hit, big, tired, worst))
     check(worst <= 40, "within the budget: " .. worst)
-    -- the other chunk mode only draws slices
-    HB.CHUNK_FULL = false
+    -- the default (since the v2 pieces) draws only slices, from the fill's end; the other mode draws the full layer
     local v = view_of({}, function(st, inp) inp.hp = 700; frame(st, inp) end)
-    draw(v); check(count("boss_chunk_p") == 0 and count("boss_chunk_q") == 0, "slices only")
+    draw(v)
+    check(count("boss_chunk_p") + count("boss_chunk_q") == 1, "a chunk of 30 % (19 slices) is over CHUNK_SLICES_MAX: full layer")
+    v = view_of({}, function(st, inp) inp.hp = 900; frame(st, inp) end)
+    draw(v); check(count("boss_chunk_p") == 0 and count("boss_chunk_q") == 0, "10 %: slices only")
+    eq(count("boss_chunk_f"), 64 - math.floor(0.9 * 64), "from the fill's slice (57) to the end (63)")
     HB.CHUNK_FULL = true
+    draw(v); check(count("boss_chunk_p") + count("boss_chunk_q") == 1, "full mode: the prefix")
+    HB.CHUNK_FULL = false
 end)
 
 case("tiling: every inner edge on a whole pixel, pieces touching, for the fill, the chunk and the stamina at many values", function()
@@ -707,28 +712,42 @@ case("ailments: the test loop builds, triggers and clears them; the other monste
     check(seen.poison and seen.paralyse and seen.stun and seen.blast and seen.tired and seen.capture, "the loop shows six ailments")
 end)
 
-case("capture mark: a thin dark cut in the health fill at the threshold, only while capturable and with the setting on", function()
+case("capture mark: a glass-shard image at the threshold, only while capturable and with the setting on (2026-12-16)", function()
     local st = new_state({ hp = 150 })
-    local function notches()
-        local out = {}
-        for _, f in ipairs(fills) do if f[3] <= 6 and f[4] > 10 then out[#out + 1] = f end end
-        return out
-    end
+    local function marks(name) return count(name) end
     st.view.cap_on, st.view.cap_t = false, 0.2
-    draw(st.view); eq(#notches(), 0, "not capturable: no notch")
+    draw(st.view); eq(marks("capture_mark"), 0, "not capturable: no mark")
     st.view.cap_on = true
     draw(st.view)
-    local n = notches()
-    eq(#n, 1, "one thin dark cut")
-    local body
-    for i = 1, N do if last[i]:find("boss_body") then body = rects[i]; break end end
+    eq(marks("capture_mark_light"), 1, "default: the light shard")
+    local body, mk
+    for i = 1, N do
+        if last[i]:find("boss_body") and not body then body = rects[i] end
+        if last[i]:find("capture_mark") then mk = rects[i] end
+    end
     local want = body[1] + (bars.X0 + 0.2 * (bars.X1 - bars.X0)) * body[2]
-    near(n[1][1] + n[1][3] * 0.5, math.floor(want + 0.5), "centred at 20 % of the fill", 1e-6)
+    near(mk[1] + mk[2] * 0.5, want, "centred at 20 % of the fill", 1.0)
     local bh = 128 * SH / 1080
-    check(n[1][2] > body[3] + bh * 34 / 128 and n[1][2] + n[1][4] < body[3] + bh * 89 / 128, "inside the fill rows")
-    check((n[1][5] >> 24) < 0x90 and (n[1][5] & 0xFFFFFF) < 0x202020, "dark and half transparent")
+    near(mk[4], bh * HB.CAP_SCALE, "CAP_SCALE x the bar's height (the bar's own height is rounded)", 1.0)
+    do
+        local KMod = require("DevilHunterWilds.boss_model")
+        local inp = KMod.test_inputs({}, 5.0, true)
+        check(inp.hp == 180.0 and inp.cap_on and inp.cap_t == 0.25 and #inp.ail == 0, "low HP test: still, 18 %, capturable at 25 %, no ailments")
+    end
+    near(mk[3] + mk[4] * (34 + 89) / 256, body[3] + bh * (34 + 89) / 256, "its fill middle on the bar's fill middle", 1.0)
     draw(st.view, { boss_x = 50, boss_y = 94, boss_w = 48, boss_h = 1.0, boss_name = true, boss_stamina = true, boss_capture = false })
-    eq(#notches(), 0, "setting off: no notch")
+    eq(marks("capture_mark"), 0, "setting off: no mark")
+    local cfg = { boss_x = 50, boss_y = 94, boss_w = 48, boss_h = 1.0, boss_name = true, boss_stamina = true, boss_capture = true }
+    cfg.boss_capture_style = "dark"
+    draw(st.view, cfg); eq(marks("capture_mark_dark"), 1, "dark: the dark shard")
+    for _, old in ipairs({ "subtle", "bold" }) do
+        cfg.boss_capture_style = old
+        draw(st.view, cfg); eq(marks("capture_mark_dark"), 1, old .. " (an old saved value): dark")
+    end
+    cfg.boss_capture_style = "bright"
+    draw(st.view, cfg); eq(marks("capture_mark_light"), 1, "bright (old): light")
+    cfg.boss_capture_style = "nonsense"
+    draw(st.view, cfg); eq(marks("capture_mark_light"), 1, "unknown style: light")
 end)
 
 print(("boss_test: %d cases ok"):format(cases))

@@ -36,10 +36,17 @@ function M.normalise(s)
     if s.mp < 0.0 then s.mp = 0.0 end
 end
 
+-- s.mp_gain (score.lua sets it per weapon: the Devil Trigger gain, docs\spec-b5-1-level1.md) multiplies MP only
 function M.add(s, mp, skill, conc)
-    s.mp = s.mp + mp
+    s.mp = s.mp + mp * (s.mp_gain or 1.0)
     s.skill = s.skill + skill
     s.conc = s.conc + conc
+    M.normalise(s)
+end
+
+-- flat MP (the skill bonuses' Devil Trigger gain): not scaled by s.mp_gain, no skill / concentration
+function M.add_mp_flat(s, x)
+    s.mp = s.mp + x
     M.normalise(s)
 end
 

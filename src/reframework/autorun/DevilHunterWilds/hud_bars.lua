@@ -22,8 +22,12 @@ local STAMINA_Y_U = 62                    -- stamina centre line below row 1's c
 local ST_REF = 150                       -- stamina total whose fill spans exactly the health row (Wilds' max stamina);
                                           -- less is shorter, more (tough on top) is squeezed to the same length
 local EDGE_W_U = 48 / 2048 * 600          -- boss_fill_edge.png: 48 px of the 2048 px piece = 14 u
-local GLASS_X_U, GLASS_Y_U, GLASS_W_U = -40, -14, 800
-local GLASS_ASPECT = 628 / 1536
+-- Vergil's glass (v2, 2026-12-15: DMC5's Glass_Default_v2 shader rebuilt from its disassembly, docs\dmc5-glass-shader.md):
+-- the piece (v3: the whole shard, past DMC5's screen edge, so moving the bars never shows a cut) covers DMC5 screen px
+-- x -62..884, y -84..365 at 2560 x 1440, where health row 1 starts at x 302, y 89.6 px and one GUI unit is 1.01 px
+-- (727 px for the 720 u row). Its alpha already holds how much of the scene shows through.
+local GLASS_X_U, GLASS_Y_U, GLASS_W_U = (-62 - 302) / 1.01, (-84 - 89.6) / 1.01, 946 / 1.01
+local GLASS_ASPECT = 449 / 946
 
 local CELL_COLOURS = { "health", "red", "lost", "heat", "heal" }    -- cell_img index 1..5
 local C_HEALTH, C_RED, C_LOST, C_HEAT, C_HEAL = 1, 2, 3, 4, 5
@@ -137,6 +141,19 @@ function M.draw_cells(view, ax, ay, u, ga)
     end
 end
 
+-- Vergil's glass, drawn on its own and first (the glue calls it before the Devil Trigger gauge and the bars): in DMC5
+-- it sits behind the emblem, the cells and the DT gauge. Counts its draw into M.draws like M.draw.
+function M.draw_glass(view, cfg)
+    G.draws = 0
+    if view.visible and cfg.bars_glass then
+        local sw, sh = d2d.surface_size()
+        local u = cfg.bars_scale * sh / 1080
+        local ax, ay = cfg.bars_x / 100 * sw, cfg.bars_y / 100 * sh
+        image(glass_img, ax + GLASS_X_U * u, ay + GLASS_Y_U * u, GLASS_W_U * u, GLASS_W_U * GLASS_ASPECT * u, view.ga)
+    end
+    M.draws = G.draws
+end
+
 local draw_impl
 function M.draw(view, cfg)
     G.draws = 0
@@ -151,10 +168,6 @@ draw_impl = function(view, cfg)
     local ax, ay = cfg.bars_x / 100 * sw, cfg.bars_y / 100 * sh
     local ga = view.ga
     local cw, ch = PITCH_U * u, CELL_H_U * u
-
-    if cfg.bars_glass then
-        image(glass_img, ax + GLASS_X_U * u, ay + GLASS_Y_U * u, GLASS_W_U * u, GLASS_W_U * GLASS_ASPECT * u, ga)
-    end
 
     M.draw_cells(view, ax, ay, u, ga)
 

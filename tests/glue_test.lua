@@ -808,6 +808,7 @@ sdk = {
     hook = function(m, pre) hooks[m.name] = pre end,
     to_managed_object = function(x) return x end,
     to_int64 = function(x) return x end,
+    to_ptr = function(x) return x end,
     get_native_field = function(o, _, f) return o[f] end,
     typeof = function(n) return n end,
     get_managed_singleton = function(n)
@@ -868,6 +869,12 @@ function FHB.draw() if FHB.throw then error("draw broke") end end
 function FHB.draw_party(sts, inps, n) FHB.party_draws = FHB.party_draws + 1; if FHB.party_throw then error("party draw broke") end end
 FHB.party_draws = 0
 package.loaded["DevilHunterWilds.hud_bars"] = FHB
+-- fake Devil Trigger gauge drawing (the real one has dt_test.lua): records the last view it was given
+local FHD = { draws = 0, inits = 0 }
+function FHD.init() FHD.inits = FHD.inits + 1; return 70, 0 end
+function FHD.counts() return 70, 0 end
+function FHD.draw(view) FHD.draws = FHD.draws + 1; FHD.view = view end
+package.loaded["DevilHunterWilds.hud_dt"] = FHD
 -- fake party gauges (the real ones have party_test.lua): row 1 is a support hunter with key FPG.key, rows 2-4 are empty
 local FPG = { hidden = false, failed = false, rows = 0, hides = 0, restores = 0, key = 5001, hp = 80.0 }
 function FPG.read(rows)
@@ -1537,6 +1544,90 @@ case("party bars watchdog: Wilds' gauges are hidden only while ours draw; settin
     eq(#logs, nlogs + 1, "failure logged once")
     S.v.party_bars_on = false
     S.v.bars_on = false
+end)
+
+case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart / quest / hunter / disabled, hidden with the HUD", function()
+    local S = R.settings
+    local key_down, ui_open = false, false
+    reframework = { is_key_down = function(_, vk) return key_down and vk == 0x41 end, is_drawing_ui = function() return ui_open end }
+    S.v.bars_on = false
+    S.v.dt_on, S.v.dt_key, S.v.dt_pad_combo, S.v.dt_sound_set, S.v.hud_show = true, 0x41, 0, "vergil", true
+    step(2)
+    local played0 = #audio.played
+    local function played_last() if #audio.played == played0 then return nil end return audio.played[#audio.played] end
+    R.s.mp = 20.0; step(1)
+    key_down = true; step(1); key_down = false; step(1)
+    check(not R.dt.on, "below 3 bars: no DT")
+    eq(R.dt_view.t_empty > 0, true, "the empty event reached the view")
+    eq(played_last(), nil, "no sound for an empty press (DMC5 has none)")
+    R.s.mp = 60.0; step(2)
+    eq(R.dt_view.visible, true, "gauge visible with the HUD on")
+    key_down = true; step(1); key_down = false
+    check(R.dt.on, "3+ bars: on"); check(math.abs(R.s.mp - 45.0) < 0.5, "cost 15 (got " .. R.s.mp .. ")")
+    eq(played_last(), "dhw/dt/vergil/on.flac", "on cue")
+    check(R.dt_view.on and R.dt_view.t_on > 0, "view says on")
+    local g0 = R.s.mp
+    step(60)
+    check(R.dt.on and R.s.mp < g0 - 4.0 and R.s.mp > g0 - 6.5, "drains about 5 per second (" .. g0 .. " -> " .. R.s.mp .. ")")
+    ui_open = true; key_down = true; step(1); key_down = false; ui_open = false; step(1)
+    check(R.dt.on, "no press while the REFramework menu is open")
+    -- cart ends it and keeps the gauge
+    local mp = R.s.mp
+    act(9, 1, "app.PlayerCommonAction.cDieFront"); step(2)
+    check(not R.dt.on, "cart ends DT"); eq(R.dt.last_end, "cart", "cause cart")
+    check(R.s.mp > 0, "the gauge is kept through a cart"); act(3, 9, "app.Wp03Action.cSlash1"); step(2)
+    -- the cooldown, then on again; quest edge ends it silently
+    step(70)
+    R.s.mp = 80.0; key_down = true; step(1); key_down = false; check(R.dt.on, "on again after the cooldown")
+    local n = #audio.played
+    playing = true; step(16)
+    check(not R.dt.on, "quest start ends DT"); eq(R.dt.last_end, "quest", "cause quest")
+    eq(#audio.played, n, "no off sound for a scene change")
+    playing = false; step(80)
+    -- the master hunter object changes
+    R.s.mp = 80.0; step(1); key_down = true; step(1); key_down = false; check(R.dt.on, "on")
+    game.addr = "another hunter"; step(1)
+    check(not R.dt.on, "hunter change ends DT"); eq(R.dt.last_end, "hunter", "cause hunter")
+    step(80)
+    -- press again ends it with the off sound; the setting ends it ("disabled")
+    R.s.mp = 80.0; step(1); key_down = true; step(1); key_down = false; check(R.dt.on, "on")
+    step(1); key_down = true; step(1); key_down = false
+    check(not R.dt.on, "second press ends"); eq(R.dt.last_end, "press", "cause press")
+    eq(played_last(), "dhw/dt/vergil/off.flac", "off cue")
+    step(80)
+    R.s.mp = 80.0; step(1); key_down = true; step(1); key_down = false; check(R.dt.on, "on")
+    S.v.dt_on = false; step(1)
+    check(not R.dt.on, "setting off ends DT"); eq(R.dt.last_end, "disabled", "cause disabled"); eq(R.dt_view.visible, false, "gauge hidden")
+    S.v.dt_on = true; step(80)
+    R.s.mp = 80.0; step(1); key_down = true; step(1); key_down = false; check(R.dt.on, "on")
+    S.v.enabled = false; step(1)
+    check(not R.dt.on, "mod off ends DT"); S.v.enabled = true; step(2)
+    -- hud_show off hides the gauge; the HUD callbacks draw it only while visible
+    S.v.hud_show = false; step(2)
+    eq(R.dt_view.visible, false, "hud_show off: no gauge")
+    S.v.hud_show = true; step(2)
+    check(R.dt_view.visible, "back"); check(FHD.draws > 0, "the drawing module was called"); eq(FHD.view, R.dt_view, "with the view")
+    -- no master hunter (title screen, 2026-12-15 in game): no gauge
+    local gc = master_info.get_Character
+    master_info.get_Character = function() return nil end
+    step(200)
+    eq(R.dt_view.visible, false, "no hunter: no gauge")
+    master_info.get_Character = gc
+    step(200)
+    check(R.dt_view.visible, "hunter back: gauge back")
+    check(#audio.played > played0, "sounds played")
+    -- the binding capture through the menu: the key lands in the settings
+    S.v.dt_key = 0
+    local ui = nil
+    for _, f in ipairs(ui_fns) do f() end
+    R.dt_input.cap = nil
+    local DI = require("DevilHunterWilds.dt_input")
+    DI.start_capture(R.dt_input, "key", now_t)
+    key_down = true; step(2); key_down = false; step(2)
+    eq(S.v.dt_key, 0x41, "captured key stored")
+    reframework = nil
+    S.v.dt_key = 0
+    step(2)
 end)
 
 print(("glue_test: %d cases ok"):format(cases))

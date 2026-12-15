@@ -29,7 +29,15 @@ Your Palico, support hunters and other players in your party get a smaller one-r
 ### Monster bar
 Large monsters get a DMC5 boss bar with their name and stamina (or how long they stay tired) above it. Next to the
 name is a row of Wilds' ailment icons showing buildup for poison, sleep, paralysis, blast, stun, exhaust and
-tranquilizers. A small notch on the bar marks the point where the monster can be captured.
+tranquilizers. Once the monster can be captured, a glass shard on the bar marks the threshold (light or dark).
+
+### Devil Trigger
+Your MP meter becomes DMC5's 10-bar Devil Trigger gauge, filled by your hits and a whole bar per skill move (perfect
+evade, Perfect Guard, counter, offset, Power Clash). With 3 bars, trigger it (RB + X by default, or your own combo or
+key): slightly faster actions, a trickle of health, no small flinches and no roars, with flames, an aura and DMC5's
+sounds. Each weapon also gets its own effect that rewards playing it well: its gauge or timer lifted, or its skill
+moves (perfect dodges, Perfect Guards, counters, offsets) paying it out, never an infinite resource. Weapons that can
+guard can Perfect Guard attacks they normally can't guard. Every effect has its own switch.
 
 ### Announcer
 Pick between the default announcer, Dante, Nico or Morrison.

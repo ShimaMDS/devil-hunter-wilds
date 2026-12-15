@@ -620,6 +620,220 @@ function M.music_battle()
     return r
 end
 
+-- ------------------------------------------------------------------ input (Devil Trigger button)
+
+-- The pad held button bits (ace.PadManager -> get_MainPad() -> get_KeyOn(), as tools/bridge/radial_watch.lua reads them).
+-- The manager is resolved once and looked up again once per second while it is missing; nil = no pad / no read.
+local pad_mgr, pad_try = nil, -100.0
+local function find_pad_manager()
+    return sdk.get_managed_singleton("ace.PadManager") or sdk.get_managed_singleton("app.PadManager")
+end
+local function read_pad(mgr)
+    local pad = mgr:call("get_MainPad")
+    if not pad then pad = mgr:get_field("_MainPad") end
+    if not pad then return nil end
+    local n = tonumber(pad:call("get_KeyOn"))
+    return n and math.floor(n) or nil
+end
+-- Blocking the DT combo from the game (2026-12-15, the user: "make it so any bindings by the mod block that input
+-- in-game"; X alone uses an item, so RB+X for DT also used one). A post-hook on ace.cPadInfo.updateInputFromDevice
+-- (the pad's per-frame device read; ~600 calls/s over every pad object) takes the main pad's raw held bits for DHW,
+-- then, while every bit of the combo is held, clears the combo bits from the pad's KEY_INFO (_On / _Trigger / _Release /
+-- _Repeat, 32-bit words) and keeps clearing them until all of the combo's buttons are let go. Pressing the other
+-- button first still reaches the game (it has already seen it alone). Confirmed in game with a bridge test: RB held,
+-- X pressed, no item used. Offsets come from the type database at install; if they can't be read, nothing is hooked.
+local PB = { combo = 0, installed = false, this = nil, main = nil, main_t = -10.0, masking = false,
+             raw = nil, raw_t = -10.0, masked = 0, key = nil, words = nil }
+M.pad_block = PB   -- the glue sets PB.combo every frame (0 = don't block)
+
+function M.install_pad_block()
+    if PB.installed then return true end
+    if not (sdk and sdk.hook and sdk.find_type_definition) then return false end   -- no game (stub tests): quietly off
+    local td = sdk.find_type_definition("ace.cPadInfo")
+    if not (td and td.get_field and td.get_method) then return false end
+    local m = td and td:get_method("updateInputFromDevice")
+    local kf = td and td:get_field("_Key")
+    local kt = sdk.find_type_definition("ace.cPadInfo.KEY_INFO")
+    if not (m and kf and kt) then return false, "ace.cPadInfo.updateInputFromDevice / _Key not found" end
+    local words = {}
+    for _, n in ipairs({ "_On", "_Trigger", "_Release", "_Repeat" }) do
+        local f = kt:get_field(n)
+        if not f then return false, "KEY_INFO." .. n .. " not found" end
+        words[#words + 1] = f:get_offset_from_fieldptr()
+    end
+    PB.key, PB.words = kf:get_offset_from_base(), words
+    local on_off = PB.key + words[1]
+    sdk.hook(m, function(args)
+        PB.this = args[2]
+    end, function(retval)
+        local this = PB.this
+        if not this then return retval end
+        PB.this = nil
+        local t = os.clock()
+        if t - PB.main_t > 1.0 then          -- the main pad object, looked up once a second
+            PB.main_t = t
+            local ok, mgr = pcall(find_pad_manager)
+            local pad = ok and mgr and mgr:call("get_MainPad") or nil
+            PB.main = pad and pad:get_address() or nil
+        end
+        if sdk.to_int64(this) ~= PB.main then return retval end
+        local pad = sdk.to_managed_object(this)
+        if not pad then return retval end
+        local on = pad:read_dword(on_off) & 0xffffffff
+        PB.raw, PB.raw_t = on, t
+        local combo = PB.combo
+        if combo == 0 then PB.masking = false; return retval end
+        local held = on & combo
+        if held == combo then PB.masking = true elseif held == 0 then PB.masking = false end
+        if PB.masking then
+            for i = 1, #words do
+                local o = PB.key + words[i]
+                local v = pad:read_dword(o) & 0xffffffff
+                if v & combo ~= 0 then pad:write_dword(o, v & ~combo) end
+            end
+            PB.masked = PB.masked + 1
+        end
+        return retval
+    end)
+    PB.installed = true
+    return true
+end
+
+-- The keyboard key, the same way (2026-12-15; a side agent: the keyboard DT key still reached the game). The game keeps
+-- key states in ace.MouseKeyboardManager:get_MainMouseKeyboard() (ace.cMouseKeyboardInfo) ._Keys, a KEY_INFO[] of 106
+-- 4-byte records (_On / _Trigger / _Release / _Repeat bools); its static KEYBOARD_KEY_MAP pairs Windows key codes
+-- (via.hid.KeyboardKey) with record indices. A post-hook on ace.MouseKeyboardManager.update clears the DT key's record
+-- while the key is held and for 2 frames after (so a release doesn't reach the game either). Array data at +0x20 (the
+-- count at +0x1C is checked before every write). DHW's own read (reframework:is_key_down) is not affected.
+local KB = { vk = 0, installed = false, idx = nil, idx_vk = -1, arr = nil, info = nil, arr_t = -10.0, tail = 0,
+             masked = 0, map = nil, mouse = false, mouse_frames = 0 }
+M.key_block = KB   -- the glue sets KB.vk every frame (0 = don't block) and KB.mouse (our window is open)
+-- The mouse, while our window (F2) is open (2026-12-15, the user: the camera moved and clicks outside the window
+-- registered as moves): the same hook clears the mouse button records (KEY_INFO 0-6, MOUSE_KEY_MAP) and zeroes the
+-- movement the game reads from cMouseKeyboardInfo: _MouseMovePos (+40), _MouseDeltaPos (+48), _MouseRawDeltaPos (+56)
+-- (via.Point = 2 floats) and _MouseWheelDelta (+68). Offsets from the type database at install.
+local MOUSE_RECORDS = 7
+local MOUSE_ZERO = {}   -- { offset, bytes } filled at install
+local SIDES = { [16] = { 160, 161 }, [17] = { 162, 163 }, [18] = { 164, 165 } }   -- Shift / Ctrl / Alt: both sides
+
+local function key_indices(vk)
+    if vk == KB.idx_vk then return KB.idx end
+    local list = {}
+    for _, code in ipairs(SIDES[vk] or { vk }) do
+        local i = KB.map[code]
+        if i then list[#list + 1] = i end
+    end
+    KB.idx, KB.idx_vk = (#list > 0) and list or nil, vk
+    return KB.idx
+end
+
+function M.install_key_block()
+    if KB.installed then return true end
+    if not (sdk and sdk.hook and sdk.find_type_definition) then return false end
+    local mt = sdk.find_type_definition("ace.MouseKeyboardManager")
+    local it = sdk.find_type_definition("ace.cMouseKeyboardInfo")
+    if not (mt and it and mt.get_method and it.get_field) then return false end
+    local m = mt:get_method("update")
+    local mf = it:get_field("KEYBOARD_KEY_MAP")
+    if not (m and mf) then return false, "MouseKeyboardManager.update / KEYBOARD_KEY_MAP not found" end
+    local map = mf:get_data(nil)
+    if not map then return false, "KEYBOARD_KEY_MAP is empty" end
+    KB.map = {}
+    for i = 0, map:get_size() - 1 do
+        local e = map:get_element(i)
+        local code, idx = e and e:get_field("m_Item1"), e and e:get_field("m_Item2")
+        if code and idx then KB.map[tonumber(code)] = tonumber(idx) end
+    end
+    for _, spec in ipairs({ { "_MouseMovePos", 8 }, { "_MouseDeltaPos", 8 }, { "_MouseRawDeltaPos", 8 },
+                            { "_MouseWheelDelta", 4 } }) do
+        local f = it:get_field(spec[1])
+        if f then MOUSE_ZERO[#MOUSE_ZERO + 1] = { f:get_offset_from_base(), spec[2] } end
+    end
+    sdk.hook(m, nil, function(retval)
+        local vk = KB.vk
+        if vk == 0 then KB.tail = 0 end
+        if vk == 0 and not KB.mouse then return retval end
+        local t = os.clock()
+        if t - KB.arr_t > 1.0 then          -- the main keyboard's info and key array, looked up once a second
+            KB.arr_t = t
+            local ok, info = pcall(function()
+                local mgr = sdk.get_managed_singleton("ace.MouseKeyboardManager")
+                return mgr and mgr:call("get_MainMouseKeyboard")
+            end)
+            KB.info = ok and info or nil
+            KB.arr = KB.info and KB.info:get_field("_Keys") or nil
+        end
+        local arr = KB.arr
+        if not arr then return retval end
+        local n = arr:read_dword(0x1C)
+        if KB.mouse and KB.info then        -- our window is open: no clicks, no camera movement, no wheel for the game
+            for i = 0, MOUSE_RECORDS - 1 do
+                if i < n then arr:write_dword(0x20 + i * 4, 0) end
+            end
+            for i = 1, #MOUSE_ZERO do
+                local z = MOUSE_ZERO[i]
+                if z[2] == 8 then KB.info:write_qword(z[1], 0) else KB.info:write_dword(z[1], 0) end
+            end
+            KB.mouse_frames = KB.mouse_frames + 1
+        end
+        local idx = vk ~= 0 and key_indices(vk) or nil
+        if not idx then return retval end
+        local held = false
+        for i = 1, #idx do
+            if idx[i] < n and arr:read_byte(0x20 + idx[i] * 4) ~= 0 then held = true end
+        end
+        if held then KB.tail = 2 elseif KB.tail > 0 then KB.tail = KB.tail - 1 end
+        if held or KB.tail > 0 then
+            for i = 1, #idx do
+                if idx[i] < n then arr:write_dword(0x20 + idx[i] * 4, 0) end
+            end
+            KB.masked = KB.masked + 1
+        end
+        return retval
+    end)
+    KB.installed = true
+    return true
+end
+
+function M.pad_bits(now)
+    -- with the blocker installed, the raw bits it took before clearing (the game's own KeyOn no longer has the combo)
+    if PB.installed and PB.raw and os.clock() - PB.raw_t < 0.5 then return PB.raw end
+    if not pad_mgr then
+        if now - pad_try < 1.0 then return nil end
+        pad_try = now
+        local ok, mgr = pcall(find_pad_manager)
+        if not ok or not mgr then
+            if not ok then warn_once("pad", "pad manager lookup failed: " .. tostring(mgr)) end
+            return nil
+        end
+        pad_mgr = mgr
+    end
+    local ok, bits = pcall(read_pad, pad_mgr)
+    if not ok then
+        warn_once("pad_read", "pad read failed: " .. tostring(bits))
+        pad_mgr = nil
+        return nil
+    end
+    return bits
+end
+
+-- is the key with this VK code held (reframework:is_key_down); false without the API
+function M.key_down(vk)
+    local r = reframework
+    if not r then return false end
+    local ok, d = pcall(r.is_key_down, r, vk)
+    if not ok then warn_once("key", "key read failed: " .. tostring(d)); return false end
+    return d == true
+end
+
+-- is the REFramework menu open (it has focus: no game input)
+function M.ui_open()
+    local r = reframework
+    if not r then return false end
+    local ok, d = pcall(r.is_drawing_ui, r)
+    return ok and d == true
+end
+
 -- Turbo's multiplayer gate (pure, tested): Turbo runs unless it is switched off for multiplayer and other people are in.
 function M.turbo_allowed(others, off_in_mp)
     return not (off_in_mp and (others or 0) > 0)

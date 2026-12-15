@@ -465,8 +465,10 @@ case("draw: positions follow the setting and the screen; alpha is always 0..1; n
     near(rx[1], 256, "cell 0 x = 10 % of 2560"); near(ry[1], 288, "y = 20 % of 1440")
     near(rx[2] - rx[1], 72 * 1440 / 1080, "pitch 72 u at scale 1.0 on 1440p")
     near(ry[11] - ry[1], 30 * 1440 / 1080, "row 2 is 30 u below")
-    eq(count("glass_shard"), 1, "glass when asked")
-    draw(st.view, cfg); eq(count("glass_shard"), 0, "no glass by default")
+    eq(count("glass_shard"), 0, "M.draw never draws the glass (the glue draws it first, behind the DT gauge)")
+    HB.draw_glass(st.view, { bars_x = 10, bars_y = 20, bars_scale = 1.0, bars_glass = true })
+    eq(HB.draws, 1, "draw_glass: one image when asked")
+    HB.draw_glass(st.view, cfg); eq(HB.draws, 0, "no glass by default")
     -- invisible view draws nothing
     local hidden = M.new()
     eq(draw(hidden.view), 0, "hidden view: nothing")

@@ -131,6 +131,14 @@ local function sort_library(list)
     end)
 end
 
+local function plog(P, once_key, msg)
+    if once_key then
+        if P.logged[once_key] then return end
+        P.logged[once_key] = true
+    end
+    if P.log then pcall(P.log, msg) end
+end
+
 -- One manifest per call (the dynamic ones are 70-260 KB of JSON): returns true when the scan is complete.
 function M.scan_step(P)
     local sc = P.scan
@@ -148,6 +156,7 @@ function M.scan_step(P)
                 end
             end
         end
+        sc.globbed = globbed    -- when the folder was not globbed, absent manifests are expected: no skip lines
         if not globbed then
             for i = 1, #M.KNOWN do sc.queue[#sc.queue + 1] = M.KNOWN[i] end
         end
@@ -164,8 +173,49 @@ function M.scan_step(P)
         local e = entry_of(id, m)
         P.lib.list[#P.lib.list + 1] = e
         P.lib.by_id[id] = e
+    elseif sc.globbed then
+        local why
+        if not ok then why = "load failed: " .. tostring(m)
+        elseif type(m) ~= "table" then why = "empty or not a table"
+        elseif type(m.nodes) ~= "table" then why = "no nodes"
+        else why = "no states" end
+        plog(P, "scan:" .. id, "music: manifest skipped (" .. id .. "): " .. why)
     end
     return false
+end
+
+-- The character themes the extractor reads from DMC5's latest update (patch_005), with the names players know.
+M.CHARACTER_THEMES = {
+    { id = "nero", name = "Devil Trigger" },
+    { id = "dante", name = "Subhuman" },
+    { id = "v", name = "Crimson Cloud" },
+    { id = "vm", name = "Bury the Light (Vergil, rank-driven)" },
+    { id = "vergil", name = "Bury the Light (Vergil)" },
+}
+
+-- Names of the character themes that are not installed ({} until the scan is done, or when nothing is extracted at all:
+-- the "no music tracks found" message covers that).
+function M.missing_themes(P)
+    local out = {}
+    if not P.scan.done or #P.lib.list == 0 then return out end
+    for i = 1, #M.CHARACTER_THEMES do
+        local t = M.CHARACTER_THEMES[i]
+        if not P.lib.by_id[t.id] then out[#out + 1] = t.name end
+    end
+    return out
+end
+
+-- menu hint: true once the scan is done and any character theme is missing
+function M.missing_four(P)
+    return #M.missing_themes(P) > 0
+end
+
+-- the menu text for it (nil when nothing is missing)
+function M.missing_warning(P)
+    local names = M.missing_themes(P)
+    if #names == 0 then return nil end
+    return "Not extracted: " .. table.concat(names, ", ") .. ". They come from DMC5's latest update: "
+        .. "verify DMC5's files in Steam, then run the extractor again."
 end
 
 function M.scan_all(P)
@@ -201,14 +251,6 @@ function M.new(cfg)
         err = "", avail = nil, avail_why = "", disabled = false, logged = {},
     }
     return P
-end
-
-local function plog(P, once_key, msg)
-    if once_key then
-        if P.logged[once_key] then return end
-        P.logged[once_key] = true
-    end
-    if P.log then pcall(P.log, msg) end
 end
 
 local function A(P) return P.api or dhw_audio end
@@ -815,7 +857,10 @@ function M.pick_track(P)
     if #cand == 0 then
         for i = 1, #M.FOUR do if installed(P, M.FOUR[i]) then cand[#cand + 1] = M.FOUR[i] end end
     end
-    if #cand == 0 and #P.lib.list > 0 then cand[1] = P.lib.list[1].id end
+    -- none of those installed (e.g. the extractor didn't finish DMC5's bgm_ingame bank, which holds all four character
+    -- themes): any installed track. Before 0.1.2 this took the first one found, so a player with only the boss and
+    -- jukebox tracks always heard Silver Bullet (a Nexus comment, 2026-12-15).
+    if #cand == 0 then for i = 1, #P.lib.list do cand[#cand + 1] = P.lib.list[i].id end end
     if #cand == 0 then return nil end
     if #cand >= 2 and P.last_random then
         local out = {}

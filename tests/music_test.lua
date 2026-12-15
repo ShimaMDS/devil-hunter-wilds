@@ -292,6 +292,70 @@ case("Random: never the same twice with 2+ ticked, pool of one, empty pool = the
     check(music.pick_track(P) ~= nil, "no pool at all: the four")
 end)
 
+case("Random without the character themes (bgm_ingame not extracted): any installed track, not always the first (Silver Bullet)", function()
+    local env = new_env({ load_json = function(rel)
+        if rel:find("/nero/") or rel:find("/dante/") or rel:find("/v/") or rel:find("/vergil/") or rel:find("/vm/") then return nil end
+        return { format = "dhw-music-1", title = "X", nodes = {}, states = {} }
+    end })
+    local P = env.P
+    music.scan_all(P)
+    eq(P.lib.list[1].id, "silver_bullet", "Silver Bullet sorts first once the four and vm are missing")
+    check(music.missing_four(P), "menu hint: the character themes are missing")
+    P.theme, P.pool = "random", { "nero", "dante", "v", "vergil" }   -- the default pool, none installed
+    local seen, n = {}, 0
+    for _ = 1, 200 do local id = music.pick_track(P); if not seen[id] then seen[id] = true; n = n + 1 end end
+    check(n >= 10, "Random spreads over the installed tracks (" .. n .. " different)")
+    local full = stub_lib()
+    check(not music.missing_four(full.P), "no hint with the themes installed")
+end)
+
+case("missing character themes: warning fires for any one missing and names them; nothing when all are there", function()
+    local full = stub_lib()
+    eq(music.missing_warning(full.P), nil, "all installed: no warning")
+    eq(#music.missing_themes(full.P), 0, "all installed: nothing missing")
+    local env = new_env({ load_json = function(rel)
+        if rel:find("/nero/") or rel:find("/dante/") then return nil end
+        return { format = "dhw-music-1", title = "X", nodes = {}, states = {} }
+    end })
+    check(not music.missing_four(env.P), "no hint before the scan is done")
+    music.scan_all(env.P)
+    check(music.missing_four(env.P), "two of five missing: the hint fires")
+    eq(music.missing_warning(env.P),
+        "Not extracted: Devil Trigger, Subhuman. They come from DMC5's latest update: verify DMC5's files in Steam, then run the extractor again.",
+        "the warning names the two")
+    local one = new_env({ load_json = function(rel)
+        if rel:find("/vergil/") then return nil end
+        return { format = "dhw-music-1", title = "X", nodes = {}, states = {} }
+    end })
+    music.scan_all(one.P)
+    check(music.missing_warning(one.P):find("Not extracted: Bury the Light (Vergil).", 1, true), "one missing is enough")
+    local none = new_env({ load_json = function() return nil end })
+    music.scan_all(none.P)
+    eq(music.missing_warning(none.P), nil, "nothing extracted at all: no theme warning (the 'no music tracks' message covers it)")
+end)
+
+case("scan: a globbed manifest that fails to load or lacks nodes / states is logged once, not dropped silently", function()
+    local env = new_env({ load_json = function(rel)
+        if rel:find("/bad/") then error("parse boom") end
+        if rel:find("/nonodes/") then return { format = "x", states = {} } end
+        if rel:find("/nostates/") then return { format = "x", nodes = {} } end
+        return { format = "dhw-music-1", title = "X", nodes = {}, states = {} }
+    end })
+    env.P.glob = function() return { "DevilHunterWilds/music/bad/manifest.json", "DevilHunterWilds/music/nonodes/manifest.json",
+        "DevilHunterWilds/music/nostates/manifest.json", "DevilHunterWilds/music/nero/manifest.json" } end
+    music.scan_all(env.P)
+    eq(#env.P.lib.list, 1, "only the good one is listed")
+    local joined = table.concat(env.logs, "\n")
+    check(joined:find("manifest skipped (bad): load failed", 1, true), "load failure logged")
+    check(joined:find("manifest skipped (nonodes): no nodes", 1, true), "missing nodes logged")
+    check(joined:find("manifest skipped (nostates): no states", 1, true), "missing states logged")
+    eq(#env.logs, 3, "one line per bad file")
+    -- without a glob (fallback over the known ids) absent files are expected: silent
+    local env2 = new_env({ load_json = function() return nil end })
+    music.scan_all(env2.P)
+    eq(#env2.logs, 0, "fallback scan logs nothing")
+end)
+
 if not HAVE_REAL then
     print("music_test: extracted tracks not found under " .. DATA_ROOT .. "DevilHunterWilds/music; the scheduler cases are skipped")
     print(("music_test: %d cases ok (%d skipped)"):format(cases, skipped + 1))

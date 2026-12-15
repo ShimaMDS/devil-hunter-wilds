@@ -11,6 +11,8 @@
 -- instance, so a flurry is worth more than one hit but can't farm the gauge. Ranged bursts score once, and their
 -- further hits are smaller extras (RANGED_EXTRA_SCALE / _CAP below).
 
+local meters = require("DevilHunterWilds.meters")
+
 local M = {}
 
 -- provisional thresholds on the summed runtime MV (runtime MV includes the game's multipliers); tune.json: heavy_mv.<key>
@@ -151,6 +153,13 @@ M.BONUS_PTS = { evade = 300, guard = 300, counter = 300, offset = 300, clash = 3
 M.BONUS_GROUP = { evade = "dodge", counter = "dodge", guard = "guard", offset = "offset", clash = "clash",
     guardpoint = "guard" }
 M.BONUS_GAP_S = 1.0
+-- Devil Trigger gauge (docs\spec-b5-1-level1.md, the gauge is s.mp, 100 = 10 bars): each bonus that pays adds flat MP
+-- (not scaled by DT_GAIN): one bar, guard point half a bar. A weapon's MP from hits and moves is scaled by DT_GAIN
+-- (meters.add reads s.mp_gain): 2.0 by default, LS 1.2 because its spirit moves already pay MP (mp_pace.lua: every
+-- weapon lands at 60-108 s from empty to full).
+M.BONUS_MP = { evade = 10, guard = 10, counter = 10, offset = 10, clash = 10, guardpoint = 5 }
+M.DT_GAIN = { LS = 1.2 }
+M.DT_GAIN_DEFAULT = 2.0
 M.BONUS_ACTIONS = {
     ["Wp02Action.cJustDodge"] = "evade", ["Wp02Action.cJustDodgeFront"] = "evade", ["Wp02Action.cJustDodgeBack"] = "evade",
     ["Wp02Action.cJustDodgeLeft"] = "evade", ["Wp02Action.cJustDodgeRight"] = "evade",
@@ -245,6 +254,14 @@ function M.set_thresholds(sc, heavy_mv, ranged_heavy)
     sc.heavy_mv, sc.ranged_heavy = copy(M.DEFAULT_HEAVY_MV), copy(M.DEFAULT_RANGED_HEAVY)
     for k, v in pairs(heavy_mv or {}) do if type(v) == "number" then sc.heavy_mv[k] = v end end
     for k, v in pairs(ranged_heavy or {}) do if type(v) == "number" then sc.ranged_heavy[k] = v end end
+end
+
+-- the MP gain of the weapon on the core's state (nil weapon key = leave it)
+local function set_gain(sc, wkey)
+    if not wkey then return end
+    local g = M.DT_GAIN[wkey] or M.DT_GAIN_DEFAULT
+    local s = sc.s
+    if s.mp_gain ~= g then s.mp_gain = g end
 end
 
 function M.reset(sc)
@@ -344,18 +361,21 @@ end
 
 -- a skill bonus of kind (M.BONUS_PTS) at time t, once per group per M.BONUS_GAP_S; true if it paid
 function M.bonus_event(sc, kind, t)
-    if not sc.core.bonus then return false end
     local g = M.BONUS_GROUP[kind] or kind
     if t - (sc.bonus_t[g] or -100.0) < M.BONUS_GAP_S then return false end
     sc.bonus_t[g] = t
     sc.bonus_n[kind] = (sc.bonus_n[kind] or 0) + 1
     sc.bonus_last = kind
-    sc.core.bonus(sc.s, M.BONUS_PTS[kind] or 0)
+    if sc.core.bonus then sc.core.bonus(sc.s, M.BONUS_PTS[kind] or 0) end
+    local mp = M.BONUS_MP[kind]
+    if mp then meters.add_mp_flat(sc.s, mp) end
     return true
 end
 
 function M.action_changed(sc, id, name, t)
     if id == sc.inst_id then return end
+    local wn = name:match("^Wp(%d%d)Action")   -- the weapon of the action set: its MP gain applies from the first move
+    if wn then set_gain(sc, sc.weapon_key(tonumber(wn))) end
     local bk = bonus_kind(sc, name)
     if bk then M.bonus_event(sc, bk, t) end
     start_instance(sc, id, name, t)
@@ -465,6 +485,7 @@ function M.hit(sc, rec, t)
         return
     end
     local wkey = sc.weapon_key(rec.weapon)
+    set_gain(sc, wkey)
     sc.move.points_scale = M.POINTS_SCALE[wkey]  -- the weapon's buff (nil = 1) for every call this hit makes
     sc.move.repeat_mult = M.REPEAT_MULT[wkey]     -- the weapon's repeat cut (nil = tune.repeat_mult)
     if M.RANGED[wkey] then return ranged_hit(sc, rec, wkey, t) end

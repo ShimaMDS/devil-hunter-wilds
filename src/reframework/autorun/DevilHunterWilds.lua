@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "0.1.1"
+local VERSION = "0.2"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -88,8 +88,40 @@ end
 local FW_UP = sdk.find_type_definition("via.Application"):get_method("get_UpTimeSecond()")
 local fw_started = false
 
+-- B5.1: Devil Trigger level 1 (state, input, sounds, HUD gauge; docs\spec-b5-1-level1.md). A missing or broken part disables
+-- only Devil Trigger (or its sounds / its drawing).
+local DT, DI, DS, HDT, DE, DP   -- effects (dt_effects), profiles (dt_profiles); state (pure), input (pure), sounds, d2d drawing
+local DA                        -- the look on the hunter (dt_aura: the DMC5 flame aura)
+local DW                        -- per-weapon effects (dt_weapons, B5.5)
+do
+    local ok, m = pcall(require, "DevilHunterWilds.devil_trigger")
+    if ok then DT = m else elog("devil_trigger.lua did not load (no Devil Trigger): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.dt_input")
+    if ok then DI = m else elog("dt_input.lua did not load (no Devil Trigger button): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.dt_sound")
+    if ok then DS = m else elog("dt_sound.lua did not load (no Devil Trigger sounds): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.hud_dt")
+    if ok then HDT = m else elog("hud_dt.lua did not load (no Devil Trigger gauge): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.dt_effects")
+    if ok then DE = m else elog("dt_effects.lua did not load (Devil Trigger has no effects): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.dt_aura")
+    if ok then DA = m else elog("dt_aura.lua did not load (no Devil Trigger look): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.dt_weapons")
+    if ok then DW = m else elog("dt_weapons.lua did not load (no per-weapon Devil Trigger effects): " .. tostring(m)) end
+    ok, m = pcall(require, "DevilHunterWilds.dt_profiles")
+    if ok then DP = m else elog("dt_profiles.lua did not load (default drain): " .. tostring(m)) end
+end
+
 local S = settings.new()
 settings.load(S)
+
+-- the Devil Trigger state; declared here because the cart / quest callbacks below end it
+local dts, dti, dsnd   -- state, input, sound
+local dtv = {          -- the view hud_dt.lua draws (times on the frame clock, -1000 = never)
+    visible = false, now = 0.0, gauge = 0.0, on = false, need = DT and DT.NEED or 30.0,
+    t_on = -1000.0, t_off = -1000.0, t_ready = -1000.0, t_empty = -1000.0,   -- (ready / empty: kept for the tests, not drawn)
+}
+local dt_last = "-"    -- the last DT event, for the menu
 
 -- ------------------------------------------------------------------ tuning (tune.json) and the active core
 
@@ -198,6 +230,7 @@ local function on_action(id, name)
 end
 local function on_cart()
     charge_hold.on = false
+    if dts and dts.on then DT.stop(dts, "cart") end   -- the gauge is kept (the core's cart keeps the meters)
     if MP then music.end_battle(MP) end   -- the music fades out (1.5 s) even when the style rules are off
     if not S.v.enabled or not R.core then return end
     R.core.cart(R.s)
@@ -212,6 +245,7 @@ local fight_phase = 0
 local function on_quest_edge()
     charge_hold.on = false
     phase_of, phase_n, fight_phase = {}, 0, 0
+    if dts and dts.on then DT.stop(dts, "quest") end   -- before the meters reset
     if MP then music.end_battle(MP) end
     if not R.core then return end
     R.core.reset(R.s)
@@ -535,7 +569,7 @@ local function boss_frame(t, active, read_only)
     if (active or read_only) and not boss_was_on then pcall(KG.retry) end
     boss_was_on = active or read_only
     if active and S.test.boss then
-        KM.test_inputs(kinp, t)
+        KM.test_inputs(kinp, t, S.test.boss_low)
         kinp.on = true
     elseif read_only and not active and not KG.failed then
         kinp.on = false
@@ -585,6 +619,186 @@ local function wildshud_warning()
     return wh_cache.v
 end
 
+-- ------------------------------------------------------------------ Devil Trigger (B5.1)
+-- Per frame (dt_frame, after the core's tick): the button's press edge, the state's tick (drain, cooldown, ready), the sound
+-- settings and the HUD view. Events go to the sounds and to the view's times. Level 1 changes nothing in the game.
+local function dt_event(kind, cause)
+    local t = dtv.now
+    if kind == "dt_on" then dtv.t_on = t
+    elseif kind == "dt_off" then dtv.t_off = t
+    elseif kind == "dt_ready" then dtv.t_ready = t
+    elseif kind == "dt_empty" then dtv.t_empty = t end
+    dtv.on = dts.on
+    dt_last = cause and (kind .. " (" .. cause .. ")") or kind
+    if DS then
+        local ok, err = pcall(DS.on_event, dsnd, kind, cause)
+        if not ok then game.warn_once("dt_sound", "Devil Trigger sound failed: " .. tostring(err)) end
+    end
+end
+if DT then dts = DT.new(dt_event) end
+local dfx = DE and DE.new() or nil   -- Devil Trigger's effects on the hunter (speed factor, regen, armour)
+R.dt_fx = dfx
+local daura = DA and DA.new() or nil  -- Devil Trigger's look (the flame aura effect)
+R.dt_aura = daura
+local dwp = DW and DW.new() or nil     -- the per-weapon effects' state (hooks gated by it)
+R.dt_weapons = dwp
+if dwp and DW.install_hooks then   -- gated hooks (stamina, sharpness, timers, fire rate, guard reaction); they do nothing until DT runs
+    local ok, res = pcall(DW.install_hooks, dwp)
+    if not ok then elog("Devil Trigger weapon effects: hooks not installed: " .. tostring(res)) end
+end
+if daura and DA.install_equip_hook then   -- the aura lets go of the hunter during a gear change (dt_aura.lua)
+    local ok, res = pcall(DA.install_equip_hook, daura)
+    if not ok or not res then elog("Devil Trigger look: gear-change hook not installed: " .. tostring(res)) end
+end
+if game.install_pad_block then   -- the DT pad combo is kept from the game (game.lua; setting dt_pad_block)
+    local ok, res, why = pcall(game.install_pad_block)
+    if not ok or (not res and why) then
+        elog("Devil Trigger button: the game will still see the combo: " .. tostring(why or res))
+    end
+end
+if game.install_key_block then   -- the DT keyboard key, the same way (game.lua; the same setting)
+    local ok, res, why = pcall(game.install_key_block)
+    if not ok or (not res and why) then
+        elog("Devil Trigger key: the game will still see the key: " .. tostring(why or res))
+    end
+end
+-- our window's Cinzel lettering (settings.lua's DMC5 theme): fonts must be loaded at script load
+if settings.load_fonts then
+    local ok, res = pcall(settings.load_fonts)
+    if not ok or not res then ilog("window font not loaded (plain font used): " .. tostring(res)) end
+end
+if dfx and DE.install_roar_hook then   -- DT negates roars (dt_effects.lua); a failed hook only loses that
+    local ok, res = pcall(DE.install_roar_hook, dfx)
+    if not ok or not res then elog("Devil Trigger roar hook not installed: " .. tostring(res)) end
+end
+if DI then dti = DI.new() end
+if DS then dsnd = DS.new() end
+R.dt, R.dt_input, R.dt_sound, R.dt_view = dts, dti, dsnd, dtv   -- for the dev bridge and the tests
+
+local dt_addr = nil                                 -- the master hunter's address last frame
+local dt_shows = { t = -100.0, v = true }
+local dt_cap_msg = ""
+
+-- does Wilds show its HUD now (the bars' rule: bars_game's panel check)
+local function dt_game_shows(t, v)
+    if v.bars_on and BG and not S.test.bars and not BG.failed and binp.ok then return binp.game_shows ~= false end
+    if kinp.on and not S.test.boss then return kinp.game_shows ~= false end
+    if t - dt_shows.t > 0.2 then
+        dt_shows.t = t
+        if BG then
+            pcall(BG.panels, pinp, false)
+            dt_shows.v = pinp.game_shows ~= false
+        else
+            dt_shows.v = true
+        end
+    end
+    return dt_shows.v
+end
+
+-- the binding capture's result into the settings
+local function dt_capture_done(v)
+    local r = dti.cap_result
+    if not r then return end
+    dti.cap_result = nil
+    if r == "pad" then v.dt_pad_combo = dti.cap_value; settings.touch(S); dt_cap_msg = "Controller combo set: " .. DI.combo_name(dti.cap_value)
+    elseif r == "key" then v.dt_key = dti.cap_value; settings.touch(S); dt_cap_msg = "Keyboard key set: " .. DI.key_name(dti.cap_value)
+    else dt_cap_msg = "Nothing was captured; the old binding is kept." end
+end
+
+-- active = the mod is on with a rules core
+-- The DT gauge's anchor in Wilds' GUI space (hud_dt.lua M.anchor, 2026-12-16): the game's health panel (GUI020003)
+-- position and its view's ScreenSize, read once a second; a failed read keeps the last anchor (or none: the old % formula).
+local dt_anchor = { vw = 0, vh = 0, dx = 0, dy = 0, next_t = -1, SM = nil, SMT = nil, GUI_T = nil }
+local function read_dt_anchor()
+    local a = dt_anchor
+    a.SM = a.SM or sdk.get_native_singleton("via.SceneManager")
+    a.SMT = a.SMT or sdk.find_type_definition("via.SceneManager")
+    a.GUI_T = a.GUI_T or sdk.typeof("via.gui.GUI")
+    local scene = sdk.call_native_func(a.SM, a.SMT, "get_CurrentScene()")
+    local go = scene and scene:call("findGameObject(System.String)", "GUI020003")
+    local gui = go and go:call("getComponent(System.Type)", a.GUI_T)
+    local view = gui and gui:call("get_View")
+    if not view then return end
+    local size = view:call("get_ScreenSize")
+    local root = view:call("get_Child")
+    local gp = root and root:call("get_GlobalPosition")
+    if not (size and gp) then return end
+    a.vw, a.vh = size.w, size.h
+    a.dx, a.dy = gp.x - HDT.HP_BASE_X, gp.y - HDT.HP_BASE_Y
+    HDT.anchor = a
+end
+
+local function dt_frame(t, dt, active)
+    if not (DT and dts) then return end
+    local v = S.v
+    dtv.now = t
+    if HDT and HDT.place and t >= dt_anchor.next_t then
+        dt_anchor.next_t = t + 1.0
+        local ok = pcall(read_dt_anchor)
+        if not ok then dt_anchor.next_t = t + 10.0 end   -- try again later; the old anchor (or the % formula) stays
+    end
+    if not (active and v.dt_on) then
+        if dts.on then DT.stop(dts, "disabled") end
+        if dfx then DE.update(dfx, game.hunter, false, false, t, 0, false, DE.ARMOUR_ROUTE) end   -- every effect off, this frame
+        if daura then DA.update(daura, game.hunter, true, false, t) end   -- the aura off
+        if dwp then DW.update(dwp, game.hunter, nil, nil, false, dt, nil, v, nil) end   -- the weapon effects off
+        dtv.visible, dtv.on = false, false
+        return
+    end
+    local s = R.s
+    if game.addr ~= dt_addr then
+        if dts.on then DT.stop(dts, "hunter") end
+        dt_addr = game.addr
+    end
+    if dsnd then DS.configure(dsnd, v.dt_sound_set, v.dt_volume) end
+    if dti then
+        local combo, key = v.dt_pad_combo, v.dt_key
+        -- keep the combo from the game (not while a new combo is being chosen, nor with Devil Trigger off)
+        if game.pad_block then
+            game.pad_block.combo = (v.dt_pad_block and v.dt_on and dti.cap ~= "pad") and combo or 0
+        end
+        if game.key_block then
+            game.key_block.vk = (v.dt_pad_block and v.dt_on and dti.cap ~= "key") and key or 0
+        end
+        local pad = nil
+        if combo ~= 0 or dti.cap == "pad" then pad = game.pad_bits(t) end
+        local blocked = (combo ~= 0 or key ~= 0) and (S.win_open or game.ui_open())   -- REFramework's menu or our window
+        local pressed = DI.poll(dti, t, combo, key, pad, game.key_down, blocked)
+        if dti.cap_result then dt_capture_done(v) end
+        if pressed then DT.press(dts, s) end
+    end
+    -- "drain only in combat": the monster bar's read (boss_game's selection, already made this frame) says whether a large
+    -- monster is in combat; if that read is unavailable the gauge drains as usual
+    local paused = false
+    if v.dt_drain_combat_only and KG and not KG.failed then paused = not (kinp.ok and not kinp.dead) end
+    -- Test switch (2026-12-15, the user): the gauge stays full and DT is started again whenever it is off and its cooldown
+    -- is over (so a press or any end only interrupts it for a second). 2026-12-16 (the user: keep its code for later, and
+    -- for a full always-on hunt to see the performance): DEV ONLY, active only when the dev script (DevilHunterWilds_dev.lua,
+    -- never in the release zip) has defined DHW_DEV; a public install ignores a saved true.
+    if v.dt_debug_always and s and rawget(_G, "DHW_DEV") then
+        s.mp = 100.0
+        if not dts.on and dts.cool <= 0.0 then DT.press(dts, s); s.mp = 100.0 end
+        paused = true
+    end
+    local prof = DP and DP.for_weapon(game.rec and game.weapon_key and game.weapon_key(game.rec.weapon) or nil) or nil
+    DT.tick(dts, s, dt, paused, prof and prof.drain or nil)
+    local fx_on = dts.on and game.turbo_allowed(game.others, v.dt_mp_off)
+    if dfx then
+        -- the effects run while DT is on (and, with dt_mp_off, no real other player is in the session); any end clears them now
+        DE.update(dfx, game.hunter, true, fx_on, t, v.dt_regen, v.dt_armour and (prof == nil or prof.armour == "flinch"), DE.ARMOUR_ROUTE)
+    end
+    -- B5.5: the weapon's own effect, with the same `on`; skill moves come from score's counters (the master's only)
+    if dwp then
+        local ok, err = pcall(DW.update, dwp, game.hunter, nil, nil, fx_on, dt, sc and sc.bonus_n or nil, v, game.action_name)
+        if not ok then game.warn_once("dt_weapons", "Devil Trigger weapon effects failed: " .. tostring(err)) end
+    end
+    -- the look is only drawn on this PC, so it shows in multiplayer too
+    if daura then DA.update(daura, game.hunter, v.dt_look == "dmc5", dts.on, t, v.dt_colour) end
+    dtv.gauge, dtv.on = s.mp, dts.on
+    -- no hunter (title screen, loading): nothing to show; the panel fallback in dt_game_shows says "shown" there
+    dtv.visible = v.hud_show and game.hunter ~= nil and dt_game_shows(t, v)
+end
+
 -- ------------------------------------------------------------------ frame
 
 local function frame()
@@ -601,13 +815,15 @@ local function frame()
     if R.rules ~= v.rules then rebuild() end
     if not v.enabled or not R.core then
         game.multihit = nil
-        if T.active then turbo.update(T, game.hunter, false, 1.0) end
         cur_view = nil
         pend.n = 0
         bars_safe(t, false)   -- the mod is off: Wilds' own bars come back
         party_safe(t, false)
         boss_safe(t, false)
         audio_fx(t, false)
+        local okd, errd = pcall(dt_frame, t, dt, false)   -- ends a running Devil Trigger ("disabled")
+        if not okd then game.warn_once("dt", "Devil Trigger failed: " .. tostring(errd)) end
+        if T.active then turbo.update(T, game.hunter, false, 1.0) end   -- after the Devil Trigger end: speed back in the same frame
         local okm, errm = pcall(music_frame, t, v, false)
         if not okm then game.warn_once("music", "music failed: " .. tostring(errm)) end
         return
@@ -631,8 +847,7 @@ local function frame()
     R.d2d_rate = d2d_rate
     bars_safe(t, v.bars_on)
     party_safe(t, v.party_bars_on)
-    boss_safe(t, v.boss_on, v.music_on and v.music_phase_follow ~= "rank")
-    turbo.update(T, game.hunter, v.turbo and game.turbo_allowed(game.others, v.turbo_mp_off), v.turbo_factor)
+    boss_safe(t, v.boss_on, (v.music_on and v.music_phase_follow ~= "rank") or (v.dt_on and v.dt_drain_combat_only))
     game.multihit = v.multihit_fair and mh_apply or nil
 
     local core, s = R.core, R.s
@@ -691,6 +906,14 @@ local function frame()
     cur_view.hit_seq = sc and sc.scored or 0  -- the HUD pulses its halo when this changes (one scoring hit = one pulse)
     audio_fx(t, v.hud_fx_audio and v.hud_show and v.hud_effects)
     hud_test_frame(t)
+    local okd, errd = pcall(dt_frame, t, dt, true)
+    if not okd then game.warn_once("dt", "Devil Trigger failed: " .. tostring(errd)); dtv.visible = false end
+    -- Turbo after Devil Trigger: the combined factor (Turbo x DT, cap 1.33) while DT's effects run, Turbo alone the frame they end
+    do
+        local ton, tf, tcap = v.turbo and game.turbo_allowed(game.others, v.turbo_mp_off), v.turbo_factor, nil
+        if dfx then ton, tf, tcap = DE.speed(dfx, ton, tf, v.dt_speed) end
+        turbo.update(T, game.hunter, ton, tf, tcap)
+    end
     local tm = S.test.mode
     -- cycle: this script drives the HUD with a forced rank and fill from the same clock that plays the voices, so
     -- letters and voices stay in step (in game 2026-12-09 the HUD's own cycle clock drifted against ours)
@@ -741,6 +964,13 @@ if d2d and hud then
                 elog("bars: " .. missing .. " image(s) missing under reframework\\images\\DevilHunterWilds\\bars (loaded " .. loaded .. ")")
             end
         end
+        if HDT then
+            local ok, loaded, missing = pcall(HDT.init)
+            if not ok then elog("Devil Trigger gauge init failed (no gauge): " .. tostring(loaded)); HDT = nil
+            elseif missing and missing > 0 then
+                elog("Devil Trigger gauge: " .. missing .. " image(s) missing under reframework\\images\\DevilHunterWilds\\bars\\dt (loaded " .. loaded .. ")")
+            end
+        end
         if KH and kst then
             local ok, loaded, missing = pcall(KH.init)
             if not ok then elog("monster bar init failed (no monster bar): " .. tostring(loaded)); KH = nil
@@ -749,6 +979,14 @@ if d2d and hud then
             end
         end
     end, function()
+        if HB and bst and bst.view.visible and S.v.bars_glass then   -- first: Vergil's glass is behind everything (as in DMC5)
+            local ok, err = pcall(HB.draw_glass, bst.view, S.v)
+            if not ok then game.warn_once("glass_draw", "glass draw failed: " .. tostring(err)) end
+        end
+        if HDT and dtv.visible then   -- then the DT screen effects and gauge, over the glass, under the bars
+            local ok, err = pcall(HDT.draw, dtv, S.v)
+            if not ok then game.warn_once("dt_draw", "Devil Trigger draw failed: " .. tostring(err)) end
+        end
         if KH and kst and kst.view.visible then
             local ok, err = pcall(KH.draw, kst.view, S.v)
             if not ok then game.warn_once("boss_draw", "monster bar draw failed: " .. tostring(err)) end
@@ -823,6 +1061,28 @@ local ui = {
         pcall(announcer.on_event, ann, e)
     end,
 }
+if DT and DI then
+    ui.dt = {
+        status = function()
+            if not R.s then return "Devil Trigger: no rules core loaded." end
+            return DT.status_text(dts, R.s) .. (dt_last ~= "-" and ("  Last event: " .. dt_last .. ".") or "")
+        end,
+        press = function() if R.s and S.v.dt_on then DT.press(dts, R.s) end end,
+        fill = function() if R.s then R.s.mp = 100.0 end end,
+        empty = function() if R.s then R.s.mp = 0.0 end end,
+        pad_text = function() return DI.combo_name(S.v.dt_pad_combo) end,
+        key_text = function() return DI.key_name(S.v.dt_key) end,
+        capture_pad = function() dt_cap_msg = ""; DI.start_capture(dti, "pad", game.now()) end,
+        capture_key = function() dt_cap_msg = ""; DI.start_capture(dti, "key", game.now()) end,
+        clear_pad = function() S.v.dt_pad_combo = 0; settings.touch(S); dt_cap_msg = "Controller combo cleared." end,
+        clear_key = function() S.v.dt_key = 0; settings.touch(S); dt_cap_msg = "Keyboard key cleared." end,
+        capture_text = function()
+            if dti.cap == "pad" then return "Waiting... hold the buttons you want together, then let go." end
+            if dti.cap == "key" then return "Waiting... press the key." end
+            return dt_cap_msg ~= "" and dt_cap_msg or nil
+        end,
+    }
+end
 if MP then
     ui.music = {
         known = music.KNOWN_COUNT,
@@ -833,13 +1093,16 @@ if MP then
                 return "Warning: DevilHunterWildsAudio.dll is older than 1.2.1, so music and announcer play at half level.\n"
                     .. "Replace it with the one from this release (with the game closed)."
             end
+            -- 2026-12-16 (docs\research-music-missing-themes.md): names each missing theme and the real cause (DMC5's
+            -- latest update file missing); fires when ANY of them is missing
+            if music.missing_warning then return music.missing_warning(MP) end
         end,
         start =function() music.test_start(MP) end,
         stop = function() music.test_stop(MP) end,
         stop_now = function() music.stop_all(MP, 0.3) end,
     }
 end
-re.on_draw_ui(function()
+local function fill_live()
     if R.core and cur_view then
         local w = cur_view
         L.rank, L.fill, L.caution, L.skill, L.mp, L.conc = w.rank, w.fill, w.caution, w.skill, w.mp, w.conc
@@ -854,20 +1117,128 @@ re.on_draw_ui(function()
         L.bonus_evade, L.bonus_guard, L.bonus_counter, L.bonus_offset = n.evade or 0, n.guard or 0, n.counter or 0, n.offset or 0
         L.bonus_clash, L.bonus_guardpoint = n.clash or 0, n.guardpoint or 0
     end
+    L.dt = (DT and dts and R.s) and DT.status_text(dts, R.s) or nil
     L.sound = ann.name .. " " .. ann.nloaded .. " files, played " .. ann.played
     L.error = ann.err ~= "" and ann.err or (T.failed and T.err or "")
     if not R.core then L.error = "no rules core loaded (see the REFramework log)" end
+end
+
+-- our own window (settings.draw_window): the window key toggles it; capturing a new key reads the first key that goes
+-- down after the click (keys already held then are ignored; mouse buttons 1-6 and Escape never count)
+local win = { prev = false, cap = false, cap_t = 0.0, held = {}, msg = "" }
+ui.menu = {
+    key_text = function() return S.v.menu_key ~= 0 and (DI and DI.key_name(S.v.menu_key) or ("key " .. S.v.menu_key)) or "none" end,
+    capture = function()
+        win.cap, win.cap_t, win.msg = true, game.now(), ""
+        for vk = 7, 254 do win.held[vk] = game.key_down(vk) == true end
+    end,
+    clear = function() S.v.menu_key = 0; settings.touch(S); win.msg = "Window key cleared." end,
+    capture_text = function()
+        if win.cap then return "Waiting... press the key." end
+        return win.msg ~= "" and win.msg or nil
+    end,
+}
+local function window_key(t)
+    if win.cap then
+        if t - win.cap_t > 4.0 then win.cap = false; win.msg = "Nothing was captured; the old key is kept."; return end
+        for vk = 7, 254 do
+            local d = game.key_down(vk) == true
+            if d and not win.held[vk] and vk ~= 0x1B then
+                win.cap = false; S.v.menu_key = vk; settings.touch(S)
+                win.msg = "Window key set: " .. ui.menu.key_text()
+                win.prev = true               -- the press that set it doesn't also open the window
+                return
+            end
+            win.held[vk] = d
+        end
+        return
+    end
+    local k = S.v.menu_key
+    if k == 0 or (dti and dti.cap) then win.prev = false; return end
+    local d = game.key_down(k) == true
+    if d and not win.prev then S.win_open = not S.win_open end
+    win.prev = d
+end
+
+-- The engine mouse runs in relative mode while you play (AbsoluteMode false: the cursor is pulled back to the screen
+-- centre every frame for the camera; read 2026-12-15). While our window is open it is switched to absolute mode, so
+-- the cursor moves freely; the game's own value comes back when the window closes (or the scripts reset).
+local mouse = { saved = nil, obj = nil, td = nil, failed = false }
+local function mouse_free(on)
+    if mouse.failed then return end
+    if not mouse.td then
+        mouse.td = sdk.find_type_definition("via.hid.Mouse")
+        mouse.obj = sdk.get_native_singleton("via.hid.Mouse")
+        if not (mouse.td and mouse.obj) then mouse.failed = true; return end
+    end
+    if on then
+        if mouse.saved == nil then mouse.saved = sdk.call_native_func(mouse.obj, mouse.td, "get_AbsoluteMode") == true end
+        sdk.call_native_func(mouse.obj, mouse.td, "set_AbsoluteMode(System.Boolean)", true)
+    elseif mouse.saved ~= nil then
+        sdk.call_native_func(mouse.obj, mouse.td, "set_AbsoluteMode(System.Boolean)", mouse.saved)
+        mouse.saved = nil
+    end
+end
+local function mouse_free_safe(on)
+    local ok, err = pcall(mouse_free, on)
+    if not ok then mouse.failed = true; game.warn_once("mouse", "freeing the mouse failed: " .. tostring(err)) end
+end
+-- The game re-applies its cursor state every frame (probe 2026-12-15: set_ShowCursor(false) and set_ClipCursorToScreen
+-- once per frame, from app.GUI000006.updateMouseVisible, which runs once per frame). While our window is open that
+-- update is skipped and the cursor is set up as in the game's own menus: absolute mode, shown, not clipped. (The engine
+-- setters themselves can't be hooked: they share one native stub with many other setters.)
+do
+    local td = sdk.find_type_definition("app.GUI000006")
+    local m = td and td:get_method("updateMouseVisible")
+    if m then
+        local ok, err = pcall(sdk.hook, m, function()
+            if not S.win_open or mouse.failed then return end
+            local ok2 = pcall(function()
+                mouse_free(true)
+                sdk.call_native_func(mouse.obj, mouse.td, "set_ShowCursor(System.Boolean)", true)
+                sdk.call_native_func(mouse.obj, mouse.td, "set_ClipCursorToScreen(System.Boolean)", false)
+            end)
+            if ok2 then return sdk.PreHookResult.SKIP_ORIGINAL end
+        end, nil)
+        if not ok then elog("cursor hook failed: " .. tostring(err)) end
+    else
+        elog("app.GUI000006.updateMouseVisible not found: our window's cursor stays at the centre")
+    end
+end
+
+re.on_draw_ui(function()
+    fill_live()
     local ok, err = pcall(settings.draw_menu, S, ui)
     if not ok then game.warn_once("menu", "menu failed: " .. tostring(err)) end
 end)
 
+re.on_frame(function()
+    local ok, err = pcall(window_key, game.now())
+    if not ok then game.warn_once("winkey", "window key failed: " .. tostring(err)) end
+    -- every frame while open (the game may set it back), once when closed
+    if S.win_open then mouse_free_safe(true) elseif mouse.saved ~= nil then mouse_free_safe(false) end
+    -- while our window is open the game gets no mouse: no camera movement, no clicks, no wheel (game.lua key block)
+    if game.key_block then game.key_block.mouse = S.win_open and true or false end
+    if S.win_open then
+        fill_live()
+        local ok2, err2 = pcall(settings.draw_window, S, ui)
+        if not ok2 then game.warn_once("window", "window failed: " .. tostring(err2)) end
+        -- no drawn cursor: the updateMouseVisible hook makes the game show the system cursor (settings.draw_cursor, an
+        -- arrow on the foreground draw list, sat under it as a white halo; the user, 2026-12-15). Kept for a fallback.
+    end
+end)
+
 re.on_script_reset(function()
+    if mouse.saved ~= nil then mouse_free_safe(false) end   -- the camera's mouse mode back
     if KG then pcall(KG.reset) end
     if BG then pcall(BG.restore) end            -- give Wilds its health and stamina bars back
     if PG then pcall(PG.restore) end            -- and its party gauges
     if MP then pcall(music.shutdown, MP) end   -- stops and unloads every music stream
     pcall(game.battle_music_silence, false)    -- mid-fight: give Wilds its battle music back
     -- put the hunter's speed back when the scripts reload with Turbo running
+    if dfx then pcall(DE.update, dfx, game.hunter, false, false, 0, 0, false, DE.ARMOUR_ROUTE) end   -- armour flag back
+    if daura then pcall(DA.shutdown, daura) end   -- the aura's object freed
+    if dwp then pcall(DW.stop, dwp) end           -- the weapon effects' gate shut
     if T.active and game.hunter then pcall(turbo.update, T, game.hunter, false, 1.0) end
     if cap.started and type(dhw_audio) == "table" and dhw_audio.capture_stop then pcall(dhw_audio.capture_stop); cap.started = false end
 end)

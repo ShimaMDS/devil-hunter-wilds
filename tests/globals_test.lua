@@ -9,7 +9,7 @@ for name in ([[
     _G assert coroutine error ipairs math next os pairs pcall print rawget rawset require select setmetatable
     getmetatable string table tonumber tostring type utf8 xpcall
     -- REFramework
-    sdk re imgui d2d json log fs draw thread
+    sdk re imgui d2d json log fs draw thread reframework Vector2f Vector3f Quaternion
     -- our audio plugin (DevilHunterWildsAudio.dll) and the ReframeworkAudio fallback in announcer.lua
     dhw_audio loadAudio playAudio pauseAudio seekAudio setVolume deleteAudio
 ]]):gsub("%-%-[^\n]*", ""):gmatch("[%a_][%w_]*") do ALLOWED[name] = true end

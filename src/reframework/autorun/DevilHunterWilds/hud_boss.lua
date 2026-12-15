@@ -51,12 +51,29 @@ local AIL_ACTIVE_RGB = 0xFFB347
 -- Capture threshold notch (the user, 2026-12-13): shown once the monster is capturable, at the threshold's HP share.
 -- A thin dark cut through the fill, like a segment divider in the glass (the user: "something more subtle instead of
 -- a white line"; the first version was a white line with an outline sticking out of the bar).
-local CAP_W = 2                   -- px
-local CAP_A = 0.5
-local CAP_INSET = 0.15            -- kept off the fill's soft top and bottom rows, as a share of the fill's height
+-- Styles (2026-12-15, a Nexus comment: "the capture threshold line is a bit hard to see"): subtle stays the default
+-- (the user's look); bold and bright for players who want it plain. w px, a alpha, inset = share of the fill's height
+-- kept clear at top and bottom; core = an inner light line (w, a) drawn over the dark one.
+-- 2026-12-16 (the user: "remove subtle, and bold and bright should be something dark/light with our own texture so it
+-- isnt just a line"): two glass-shard images, dark and light (tools\art\gen_capture_mark.py, 64 x 128 like the bar's
+-- 128 px pieces), drawn at CAP_SCALE x the bar's height, centred on the fill at the threshold. The lines below are
+-- only the fallback when an image is missing. Old saved values map over: subtle / bold -> dark, bright -> light.
+local CAP_STYLES = {
+    dark = { w = 3, a = 0.95, inset = 0.0, img = "capture_mark_dark.png" },
+    light = { w = 4, a = 0.9, inset = 0.0, core_w = 2, core_a = 0.95, img = "capture_mark_light.png" },
+}
+CAP_STYLES.subtle, CAP_STYLES.bold, CAP_STYLES.bright = CAP_STYLES.dark, CAP_STYLES.dark, CAP_STYLES.light
+M.CAP_SCALE = 0.3          -- the mark's height x the bar piece's (the piece has wide clear margins round the thin fill;
+                           -- 1.6 then 1.0 were "way too big"; 0.3 picked by the user 2026-12-16 from in-game shots)
+local CAP_W, CAP_H = 64, 128
+local cap_img = {}           -- style -> image
+local CAP_CORE_RGB = 0xFFFFFF
 -- Draw the chunk as the full layer from the left (prefix + slices, under the fill: the spec). false = only the slices from
 -- the fill's end (no tint under the fill, more draws for a big chunk). Switch if the red shows through the fill.
-M.CHUNK_FULL = true
+M.CHUNK_FULL = false   -- v2 pieces (2026-12-15): the fill is part-transparent over the chunk, so draw the chunk only past the fill end, as DMC5 does
+-- ...up to this many slices; a longer chunk (a big combo) is drawn as the full layer (fewer draws; the fill is then tinted red
+-- for the moment the chunk shows)
+M.CHUNK_SLICES_MAX = 16
 
 local COLOURS = { "boss", "boss_chunk", "mstam", "mtired" }
 local C_BOSS, C_CHUNK, C_STAM, C_TIRED = 1, 2, 3, 4
@@ -106,6 +123,8 @@ function M.init()
     body_img = load_one(DIR .. "boss_body_1024x128.png")
     edge_img = load_one(DIR .. "boss_fill_edge.png")
     for _, k in ipairs(AIL_KEYS) do ail_img[k] = load_one(AIL_DIR .. "ail_" .. k .. ".png") end
+    cap_img.dark = load_one(DIR .. CAP_STYLES.dark.img)
+    cap_img.light = load_one(DIR .. CAP_STYLES.light.img)
     font_key = nil   -- made at the first draw, from the setting
     return loaded, missing
 end
@@ -130,12 +149,13 @@ local function draw_impl(view, cfg)
 
     image(body_img, bx, by, bw, bh, a)
     if view.chunk_on then
-        if M.CHUNK_FULL then
+        local j0 = floor(v * 64 + 1e-9)
+        if M.CHUNK_FULL or view.chunk_s1 - j0 >= M.CHUNK_SLICES_MAX then
             layer(set, C_CHUNK, view.chunk_p, view.chunk_s0, view.chunk_s1, view.chunk_ff, a, bx, by, bw, bh)
         else
-            local j0 = floor(v * 64 + 1e-9)
-            local s0 = j0 > view.chunk_s0 and j0 or view.chunk_s0
-            layer(set, C_CHUNK, 0, s0, view.chunk_s1, view.chunk_ff, a, bx, by, bw, bh)
+            -- the slices from the one holding the fill's end to the chunk's end (the chunk's prefix part would cover the
+            -- fill, so it isn't used: a chunk ending on a prefix boundary, e.g. from full HP, was drawn as nothing)
+            layer(set, C_CHUNK, 0, j0, view.chunk_s1, view.chunk_ff, a, bx, by, bw, bh)
         end
     end
     layer(set, C_BOSS, view.fill_p, view.fill_s0, view.fill_s1, view.fill_ff, a, bx, by, bw, bh)
@@ -148,9 +168,21 @@ local function draw_impl(view, cfg)
     -- capture threshold: a notch across the health fill, once the monster is capturable (boss_game, M.capture_mark)
     if view.cap_on and view.cap_t > 0 and cfg.boss_capture ~= false and d2d.fill_rect then
         local cx = G.rnd(bx + (model.X0 + view.cap_t * (model.X1 - model.X0)) * bw)
-        local inset = bh * (FILL_B - FILL_T) * CAP_INSET
-        local y0, y1 = by + bh * FILL_T + inset, by + bh * FILL_B - inset
-        d2d.fill_rect(cx - CAP_W * 0.5, y0, CAP_W, y1 - y0, (floor(a * CAP_A * 255 + 0.5) << 24) | OUTLINE_RGB)
+        local st = CAP_STYLES[cfg.boss_capture_style] or CAP_STYLES.light
+        local im = (st == CAP_STYLES.dark) and cap_img.dark or cap_img.light
+        if im then
+            local mh = bh * M.CAP_SCALE
+            local mw = mh * CAP_W / CAP_H
+            local ymid = by + bh * (FILL_T + FILL_B) * 0.5           -- the fill's middle = the image's fill middle
+            image(im, G.rnd(cx - mw * 0.5), G.rnd(ymid - mh * (FILL_T + FILL_B) * 0.5), mw, mh, a)
+        else
+            local inset = bh * (FILL_B - FILL_T) * st.inset
+            local y0, y1 = by + bh * FILL_T + inset, by + bh * FILL_B - inset
+            d2d.fill_rect(cx - st.w * 0.5, y0, st.w, y1 - y0, (floor(a * st.a * 255 + 0.5) << 24) | OUTLINE_RGB)
+            if st.core_w then
+                d2d.fill_rect(cx - st.core_w * 0.5, y0, st.core_w, y1 - y0, (floor(a * st.core_a * 255 + 0.5) << 24) | CAP_CORE_RGB)
+            end
+        end
     end
 
     local fill_l = bx + model.X0 * bw

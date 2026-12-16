@@ -679,7 +679,8 @@ local function ug_pre(s, args, st)
     local an = act and act:get_type_definition():get_name()
     if type(an) ~= "string" or not an:find("Guard", 1, true) then return end
     local hi, di
-    for i = 3, 7 do
+    -- 2026-12-16 (0.2.1): only the two real arguments (HitInfo, cHunterDamageInfo), not 3..7
+    for i = 3, 4 do
         local a = args[i]
         if a and (not sdk.is_managed_object or sdk.is_managed_object(a)) then
             local o = sdk.to_managed_object(a)
@@ -783,6 +784,8 @@ function M.install_hooks(s)
             local st = thread.get_hook_storage()
             st.dhw_ug = nil
             if s.hook_off.unguard or not s.master_addr then return end
+            -- 2026-12-16 (0.2.1): the gate first (DT off or the extra off: nothing to do, no object work in the hook)
+            if not (s.gate.pg_addr and s.gate.pg_addr == s.master_addr) then return end
             local ok = pcall(ug_pre, s, args, st)
             if not ok then
                 st.dhw_ug = nil

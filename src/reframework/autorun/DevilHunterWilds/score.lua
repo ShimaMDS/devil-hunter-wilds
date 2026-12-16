@@ -252,8 +252,9 @@ end
 
 function M.set_thresholds(sc, heavy_mv, ranged_heavy)
     sc.heavy_mv, sc.ranged_heavy = copy(M.DEFAULT_HEAVY_MV), copy(M.DEFAULT_RANGED_HEAVY)
-    for k, v in pairs(heavy_mv or {}) do if type(v) == "number" then sc.heavy_mv[k] = v end end
-    for k, v in pairs(ranged_heavy or {}) do if type(v) == "number" then sc.ranged_heavy[k] = v end end
+    -- 2026-12-16 (0.2.1): tune.json's thresholds are clamped to >= 1 (a 0 or negative value made every hit "heavy"); NaN ignored
+    for k, v in pairs(heavy_mv or {}) do if type(v) == "number" and v == v then sc.heavy_mv[k] = math.max(1.0, v) end end
+    for k, v in pairs(ranged_heavy or {}) do if type(v) == "number" and v == v then sc.ranged_heavy[k] = math.max(1.0, v) end end
 end
 
 -- the MP gain of the weapon on the core's state (nil weapon key = leave it)

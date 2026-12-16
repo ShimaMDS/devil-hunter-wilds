@@ -99,6 +99,8 @@ end
 local function kill_slots(pool, n)
     for i = 1, n do
         local s = pool[i]
+        -- 2026-12-16 (0.2.1): a slot whose GameObject is gone (a map load deleted it) is skipped: no call on a dead object
+        if s and not valid(s.go) then s = nil end
         if s and s.player then
             pcall(s.player.call, s.player, "set_Action(via.effect.PlayerAction)", M.KILL)
             pcall(s.player.call, s.player, "set_AutoStart", false)

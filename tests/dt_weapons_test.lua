@@ -773,7 +773,7 @@ do
         s.gate.pg_addr = dt_on and 77 or nil
         local ad, hi, di = hit(gt)
         local st = {}
-        DW.ug_pre(s, { nil, sd, hi, nil, nil, di }, st)
+        DW.ug_pre(s, { nil, sd, hi, di }, st)   -- checkGuard(HitInfo, cHunterDamageInfo): args 3 and 4 (0.2.1)
         local seen_gt, seen_tb = ad.f._GuardType, ad.f._IsTechGuardBreak     -- what the game's check would read
         di.f._GuardReaction = result_inside(seen_gt)
         DW.ug_post(s, st)
@@ -828,6 +828,23 @@ do
     check(s2.gate.pg_addr == nil, "its own switch off: gate shut")
     frame(s2, h2, mk("app.cHunterWp00Handling", { _ChargeTimer = 0 }), 0, false)
     check(s2.gate.pg_addr == nil and s2.master_addr ~= nil, "DT off: gate shut, the master still known (to learn Guard Up)")
+
+    -- 0.2.1: the checkGuard hook checks its gate first: with DT off it touches no object at all
+    local s4 = DW.new()
+    local first = #hooks + 1
+    DW.install_hooks(s4)
+    local cg
+    for i = first, #hooks do if hooks[i].name == "checkGuard" then cg = hooks[i] end end
+    check(cg ~= nil, "checkGuard hook installed")
+    s4.master_addr = 77
+    local touched = 0
+    local spy = obj("app.cHunterStockDamage", {})
+    spy.get_field = function() touched = touched + 1; return hunter end
+    cg.pre({ nil, spy, nil, nil })
+    check(touched == 0, "checkGuard hook: gate shut (DT off), no object work")
+    s4.gate.pg_addr = 77
+    cg.pre({ nil, spy, nil, nil })
+    check(touched > 0, "checkGuard hook: gate open, ug_pre runs")
 end
 
 print(("dt_weapons_test: %d checks, %d failed"):format(n, fails))

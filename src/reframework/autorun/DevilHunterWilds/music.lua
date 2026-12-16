@@ -40,6 +40,11 @@ M.RISER_REARM = { nero = "marker", v = "marker", vm = "marker", dante = "curve_o
 M.THEME_MODE = {}
 -- Rank-driven themes outside FOUR that are still labelled "<character> - <title>"
 M.CHARACTER_LABEL = { vm = true }
+-- The character in those labels, by track id (2026-12-16, 0.2.1): the manifest's `character` is DMC5's battle-track text
+-- (the extractor's manifest-format.md: "DMC5 / Nero combat", "Devil May Cry 5 SE / Vergil combat music"), not a name.
+-- Extractions before the extractor's current version happened to store plain names, so the menu read "Nero - Devil
+-- Trigger" for them but "DMC5 / Nero combat - Devil Trigger" for fresh ones.
+M.CHARACTER_NAME = { nero = "Nero", dante = "Dante", v = "V", vergil = "Vergil", vm = "Vergil" }
 -- Phase-driven tracks (manifest "phase_driven": Silver Bullet, DMC5's Mission 20 boss music: three sections, no RTPC
 -- layers, no riser). The manifest maps ranks to sections (E-A opening, S Devil Trigger, SS / SSS rush), so following the
 -- style rank needs nothing new; following the monster (setting music_phase_follow = "monster") replaces the rank with
@@ -113,7 +118,8 @@ local function entry_of(id, m)
     local typ = track_type(m)
     local game = game_tag(m)
     local label
-    if is_four(id) or M.CHARACTER_LABEL[id] then label = (type(m.character) == "string" and m.character or id) .. " - " .. title
+    if is_four(id) or M.CHARACTER_LABEL[id] then
+        label = (M.CHARACTER_NAME[id] or (type(m.character) == "string" and m.character) or id) .. " - " .. title
     else label = title .. " (" .. game .. ")" end
     return { id = id, title = title, type = typ, game = game, jukebox = m.jukebox, label = label }
 end
@@ -241,6 +247,7 @@ function M.new(cfg)
         theme = "random", pool = nil, volume = 70, riser_on = true, vol_dirty = true,
         follow = "monster", phase = 0,   -- phase-driven tracks: follow "monster" (M.set_phase) or "rank"
         last_random = nil,
+        bad = {},                    -- 0.2.1: track ids whose manifest couldn't be built (skipped by pick_track)
         T = nil, music = nil, riser = nil,
         state = "off", want = "off", test = nil,
         p = 0.0, rank = 0, rtpc_t = -1e9, rtpc_p = -1.0,
@@ -284,7 +291,16 @@ end
 -- true when our music would actually play at an engage (plugin ok, library scanned, at least one track): only then
 -- is Wilds' own battle music muted
 function M.can_play(P)
-    return P.scan.done and #P.lib.list > 0 and M.available(P) == true
+    if not (P.scan.done and #P.lib.list > 0 and M.available(P) == true) then return false end
+    -- 2026-12-16 (0.2.1): not when the fixed track can't be built (or every installed one can't): Wilds' own music stays
+    local bad = P.bad
+    if bad and next(bad) ~= nil then
+        local th = P.theme
+        if th ~= "random" and P.lib.by_id[th] ~= nil then return not bad[th] end
+        for i = 1, #P.lib.list do if not bad[P.lib.list[i].id] then return true end end
+        return false
+    end
+    return true
 end
 
 -- the settings the player cares about (settings.v); cheap, call every frame
@@ -322,7 +338,8 @@ end
 local function new_cursor(P, items, jump_to)
     local rng = P.rng
     local last, step = {}, {}
-    local yield = coroutine.yield
+    local yielded = 0   -- segments given so far (0.2.1: the loop guard below)
+    local function yield(a, b) yielded = yielded + 1; return coroutine.yield(a, b) end
     local visit
     local function inf(n) if n == nil or n == 0 then return 1000000 end return n end
     visit = function(it)
@@ -333,7 +350,7 @@ local function new_cursor(P, items, jump_to)
         end
         local kids = it.children
         if not kids or #kids == 0 then return end
-        local id = ik(it.item_id)
+        local id = ik(it.item_id) or it   -- 2026-12-16 (0.2.1): a group without an item_id keys the tables by itself (nil raised every frame)
         local mode = it.mode
         local av = truthy(it.avoid_repeat)
         for _ = 1, inf(it.loop) do
@@ -380,7 +397,13 @@ local function new_cursor(P, items, jump_to)
             local idx = 0
             for i = 1, #parent.children do if parent.children[i] == path[#path] then idx = i; break end end
             for i = idx + 1, #parent.children do visit(parent.children[i]) end
-            while true do visit(parent) end   -- DMC5's loops are infinite: keep visiting the enclosing group
+            -- DMC5's loops are infinite: keep visiting the enclosing group. 2026-12-16 (0.2.1): but stop when a whole pass
+            -- yields no segment (a broken manifest made this spin forever without yielding)
+            while true do
+                local before = yielded
+                visit(parent)
+                if yielded == before then return end
+            end
         end)
     else
         co = coroutine.wrap(function()
@@ -576,7 +599,9 @@ local function add_segment(P, L, segid, entry_abs, owner, fade_in)
                 base = 10 ^ ((base_db + (st.volume_db or 0)) / 20), curves = {}, ok = true }
             local function add(list)
                 for j = 1, #(list or {}) do
-                    if list[j].param == "Volume" and list[j].curve_gain then sr.curves[#sr.curves + 1] = list[j].curve_gain end
+                    -- 2026-12-16 (0.2.1): a curve with no points is skipped (curve_at read pts[1] of nothing every frame)
+                    local cg = list[j].curve_gain
+                    if list[j].param == "Volume" and type(cg) == "table" and #cg > 0 then sr.curves[#sr.curves + 1] = cg end
                 end
             end
             add(st.rtpc); add(pl and pl.rtpc); add(s.rtpc)
@@ -668,10 +693,12 @@ local function start_node(P, L, dst, entry_at, r, fade_in)
 end
 
 local function bar_beat(L, inst)
-    local mt = inst.seg.meter or L.meter
-    local beat = 60.0 / mt.tempo
+    local mt = inst.seg.meter or L.meter or {}
+    -- 2026-12-16 (0.2.1): a manifest segment meter without a tempo falls back to the layer's, then 120 (it divided by nil)
+    local beat = 60.0 / (mt.tempo or (L.meter and L.meter.tempo) or 120)
     return beat * (mt.beats_per_bar or 4), beat
 end
+M.bar_beat, M.new_cursor = bar_beat, new_cursor   -- for the tests (0.2.1)
 
 -- When a switch of layer L to `dst` would land if asked now (the rule's sync point); also the rule and the sounding segment.
 local function sync_of(P, L, dst, now)
@@ -839,28 +866,39 @@ end
 -- ------------------------------------------------------------------ track choice and engage
 
 local function installed(P, id) return P.lib.by_id[id] ~= nil end
+-- 2026-12-16 (0.2.1): installed and not marked bad (P.bad[id]: its manifest couldn't be built at an engage)
+local function usable(P, id) return P.lib.by_id[id] ~= nil and not (P.bad and P.bad[id]) end
 
 -- the theme setting -> a track id: a fixed track, or Random from the pool (never the previous pick if 2+ are ticked)
 function M.pick_track(P)
     if not P.scan.done then M.scan_all(P) end
     local th = P.theme
-    if th ~= "random" and installed(P, th) then return th end
+    if th ~= "random" and installed(P, th) then
+        -- a fixed track that can't be built: no track at all (M.can_play is false, Wilds' own music plays)
+        if P.bad and P.bad[th] then return nil end
+        return th
+    end
     local cand = {}
     local pool = P.pool
     if type(pool) == "table" then
         local seen = {}
         for i = 1, #pool do
             local id = pool[i]
-            if installed(P, id) and not seen[id] then seen[id] = true; cand[#cand + 1] = id end
+            if usable(P, id) and not seen[id] then seen[id] = true; cand[#cand + 1] = id end
         end
     end
     if #cand == 0 then
-        for i = 1, #M.FOUR do if installed(P, M.FOUR[i]) then cand[#cand + 1] = M.FOUR[i] end end
+        for i = 1, #M.FOUR do if usable(P, M.FOUR[i]) then cand[#cand + 1] = M.FOUR[i] end end
     end
     -- none of those installed (e.g. the extractor didn't finish DMC5's bgm_ingame bank, which holds all four character
     -- themes): any installed track. Before 0.1.2 this took the first one found, so a player with only the boss and
     -- jukebox tracks always heard Silver Bullet (a Nexus comment, 2026-12-15).
-    if #cand == 0 then for i = 1, #P.lib.list do cand[#cand + 1] = P.lib.list[i].id end end
+    if #cand == 0 then
+        for i = 1, #P.lib.list do
+            local id = P.lib.list[i].id
+            if usable(P, id) then cand[#cand + 1] = id end
+        end
+    end
     if #cand == 0 then return nil end
     if #cand >= 2 and P.last_random then
         local out = {}
@@ -872,11 +910,24 @@ function M.pick_track(P)
     return id
 end
 
-local function engage(P)
-    local id = M.pick_track(P)
+local function engage(P, resume_id)
+    -- resume_id: a fight resuming after its outro (game.battle_signal's RESUME_S) keeps the track it had, even on Random
+    local id = (resume_id and usable(P, resume_id)) and resume_id or M.pick_track(P)
     if not id then P.err = "no music tracks found: run \"Extract DMC5 Music.bat\" from the DHW Music Extractor"; plog(P, "none", "music: " .. P.err); return false end
     local T, why = build_track(P, id)
-    if not T then P.err = why; plog(P, "build:" .. id, "music: " .. why); return false end
+    if not T then
+        -- 2026-12-16 (0.2.1): a track that can't be built is marked bad (once in the log) and one more pick is tried that
+        -- skips it; before, the fight stayed silent with Wilds' own music muted
+        P.bad = P.bad or {}
+        P.bad[id] = true
+        P.err = why; plog(P, "build:" .. id, "music: " .. why)
+        local id2 = M.pick_track(P)
+        if id2 and id2 ~= id then
+            T, why = build_track(P, id2)
+            if T then id = id2 else P.bad[id2] = true; P.err = why; plog(P, "build:" .. id2, "music: " .. why) end
+        end
+        if not T then return false end
+    end
     P.T = T
     P.vol_dirty = true   -- the group gain carries this track's makeup gain and head room
     P.music = new_layer("music", T.m.switch, T)
@@ -899,7 +950,8 @@ local function apply_state(P, now, rank)
     local T = P.T
     if want == "pre" or want == "combat" then
         if not T then
-            if not engage(P) then P.want, P.state = "off", "off"; return end
+            -- "combat" with nothing loaded only comes from a resume (a fresh fight starts with "pre")
+            if not engage(P, want == "combat" and P.resume_id or nil) then P.want, P.state = "off", "off"; return end
             T = P.T
         end
         if want == "pre" then P.riser_latch = false end
@@ -924,6 +976,9 @@ end
 
 -- state: "off" | "pre" | "combat" | "outro" | "silence" (silence = cart / quest end: a 1.5 s fade)
 function M.set_battle(P, state)
+    -- 2026-12-16 (0.2.1): an outro only follows a fight that is playing (or about to): after a cart / quest end (silence, off)
+    -- the game's delayed outro (OUTRO_HOLD_S) would have played the stinger over nothing
+    if state == "outro" and not (P.state == "pre" or P.state == "combat" or P.want == "pre" or P.want == "combat") then return end
     if state == "off" or state == "pre" or state == "combat" or state == "outro" or state == "silence" then P.want = state end
 end
 
@@ -993,7 +1048,8 @@ function M.update(P, t, rank, gauge)
     local okt, now = pcall(a.time)
     if not okt or type(now) ~= "number" then
         P.err = "dhw_audio.time failed"; plog(P, "time", "music: " .. P.err)
-        P.want, P.state, P.test = "off", "off", nil
+        -- 2026-12-16 (0.2.1): stop what plays (a 0.5 s fade) instead of only clearing the fields, which left it unmanaged
+        M.stop_all(P, 0.5)
         return
     end
     if rank == nil or rank < 0 then rank = 0 elseif rank > 7 then rank = 7 end
@@ -1084,7 +1140,8 @@ function M.update(P, t, rank, gauge)
         end
     end
     if (P.state == "outro" or P.state == "off") and layers_empty(P) then
-        -- finished: free the manifest; an engage later loads again
+        -- finished: free the manifest; an engage later loads again (a resume loads this track again)
+        P.resume_id = T.id
         P.T, P.music, P.riser = nil, nil, nil
         P.state, P.want = "off", "off"
     end

@@ -414,6 +414,17 @@ case("score: per-weapon thresholds and overrides", function()
     eq(c.calls[3][3], false, "GS threshold 100 from tune.json")
 end)
 
+case("score: tune.json thresholds are clamped to >= 1 and NaN is ignored (0.2.1)", function()
+    local c = fake_core()
+    local sc = new_sc(c)
+    score.set_thresholds(sc, { GS = 0, LS = -50, SnS = 0 / 0 }, { Bow = 0, LBG = -3 })
+    eq(sc.heavy_mv.GS, 1.0, "0 -> 1"); eq(sc.heavy_mv.LS, 1.0, "negative -> 1")
+    eq(sc.heavy_mv.SnS, score.DEFAULT_HEAVY_MV.SnS, "NaN: the default stays")
+    eq(sc.ranged_heavy.Bow, 1.0, "ranged 0 -> 1"); eq(sc.ranged_heavy.LBG, 1.0, "ranged negative -> 1")
+    score.set_thresholds(sc, { GS = 100 }, nil)
+    eq(sc.heavy_mv.GS, 100, "a sensible value passes unchanged")
+end)
+
 case("score: projectile hits join the instance for 2 s, later ones score once per second per attack", function()
     local c = fake_core()
     local sc = new_sc(c)
@@ -1323,19 +1334,47 @@ case("settings: music keys sanitize (pool is a list of ids, theme any id, volume
     eq(saved.music_volume, 70, "volume persisted"); eq(#saved.music_random_pool, 4, "pool persisted")
 end)
 
-case("game: battle_signal (pure): pre at engage, combat at a hit or after 4 s, outro at the end, a mid-fight START keeps going", function()
+case("game: battle_signal (pure): pre at engage, combat at a hit or after 4 s, outro at the end, a mid-fight START keeps going (hold / resume 0)", function()
     local st = {}
-    eq(game.battle_signal(st, false, 0, false, 0.0, 4.0), nil, "no fight")
-    eq(game.battle_signal(st, true, 1, false, 1.0, 4.0), "pre", "engage")
-    eq(game.battle_signal(st, true, 1, false, 2.0, 4.0), nil, "still pre")
-    eq(game.battle_signal(st, true, 1, true, 2.5, 4.0), "combat", "first hit")
-    eq(game.battle_signal(st, true, 2, false, 3.0, 4.0), nil, "Seikret chase START: no restart")
-    eq(game.battle_signal(st, false, 2, false, 9.0, 4.0), "outro", "end")
-    eq(game.battle_signal(st, false, 2, false, 9.5, 4.0), nil, "once")
-    eq(game.battle_signal(st, true, 3, false, 10.0, 4.0), "pre", "new fight")
-    eq(game.battle_signal(st, true, 3, false, 14.0, 4.0), "combat", "4 s without a hit")
+    eq(game.battle_signal(st, false, 0, false, 0.0, 4.0, 0, 0), nil, "no fight")
+    eq(game.battle_signal(st, true, 1, false, 1.0, 4.0, 0, 0), "pre", "engage")
+    eq(game.battle_signal(st, true, 1, false, 2.0, 4.0, 0, 0), nil, "still pre")
+    eq(game.battle_signal(st, true, 1, true, 2.5, 4.0, 0, 0), "combat", "first hit")
+    eq(game.battle_signal(st, true, 2, false, 3.0, 4.0, 0, 0), nil, "Seikret chase START: no restart")
+    eq(game.battle_signal(st, false, 2, false, 9.0, 4.0, 0, 0), "outro", "end")
+    eq(game.battle_signal(st, false, 2, false, 9.5, 4.0, 0, 0), nil, "once")
+    eq(game.battle_signal(st, true, 3, false, 10.0, 4.0, 0, 0), "pre", "new fight")
+    eq(game.battle_signal(st, true, 3, false, 14.0, 4.0, 0, 0), "combat", "4 s without a hit")
     local s2 = {}
-    eq(game.battle_signal(s2, true, 7, false, 0.0, 4.0), "pre", "switched on mid-fight: engage at once")
+    eq(game.battle_signal(s2, true, 7, false, 0.0, 4.0, 0, 0), "pre", "switched on mid-fight: engage at once")
+end)
+
+case("game: battle_signal: a drop shorter than the hold is ignored, a fight resuming within RESUME_S continues in combat (story fights)", function()
+    local st = {}
+    eq(game.battle_signal(st, true, 1, true, 0.0, 4.0), "pre", "engage")
+    eq(game.battle_signal(st, true, 1, true, 0.1, 4.0), "combat", "hit")
+    eq(game.battle_signal(st, false, 1, false, 5.0, 4.0), nil, "END: held")
+    eq(game.battle_signal(st, false, 1, false, 6.5, 4.0), nil, "still held at 1.5 s")
+    eq(game.battle_signal(st, true, 2, false, 6.6, 4.0), nil, "START again within the hold: nothing happens")
+    eq(game.battle_signal(st, false, 2, false, 10.0, 4.0), nil, "END: held")
+    eq(game.battle_signal(st, false, 2, false, 12.0, 4.0), "outro", "2 s later: outro")
+    eq(game.battle_signal(st, true, 3, false, 20.0, 4.0), "combat", "START 8 s after the outro: resume in combat, no intro")
+    eq(game.battle_signal(st, true, 3, false, 21.0, 4.0), nil, "steady")
+    eq(game.battle_signal(st, false, 3, false, 30.0, 4.0), nil, "END: held")
+    eq(game.battle_signal(st, false, 3, false, 32.0, 4.0), "outro", "outro")
+    eq(game.battle_signal(st, true, 4, false, 60.0, 4.0), "pre", "28 s later: a new fight starts from the top")
+    eq(game.battle_signal(st, true, 4, false, 64.0, 4.0), "combat", "4 s without a hit")
+end)
+
+case("game: battle_signal: a fight that ended with a kill / capture never resumes, even within RESUME_S", function()
+    local st = {}
+    eq(game.battle_signal(st, true, 1, true, 0.0, 4.0), "pre", "engage")
+    eq(game.battle_signal(st, true, 1, true, 0.1, 4.0), "combat", "hit")
+    st.no_resume = true   -- what game.music_no_resume sets while the selected monster is dead / captured
+    eq(game.battle_signal(st, false, 1, false, 5.0, 4.0), nil, "END: held")
+    eq(game.battle_signal(st, false, 1, false, 7.0, 4.0), "outro", "outro")
+    eq(game.battle_signal(st, true, 2, false, 10.0, 4.0), "pre", "next monster 3 s later: from the top")
+    eq(st.no_resume, nil, "cleared for the new fight")
 end)
 
 case("game: Wilds' battle music: hook START / END, mute with Wilds' own END action, give back with its START action", function()
@@ -1357,6 +1396,9 @@ case("game: Wilds' battle music: hook START / END, mute with Wilds' own END acti
     extra_singletons["app.SoundMusicManager"] = obj({ get_BattleMusic = function() return bm end })
     local b = game.bgm
     b.bm, b.act, b.battle, b.silenced, b.reported, b.hit = nil, {}, false, false, nil, false
+    -- the clock doesn't move here: no outro hold / resume window (both covered by the pure battle_signal cases)
+    local hold0, resume0 = game.OUTRO_HOLD_S, game.RESUME_S
+    game.OUTRO_HOLD_S, game.RESUME_S = 0, 0
     game.battle_music_silence(true)
     eq(#ran, 0, "not hooked yet: nothing")
     eq(game.music_battle(), nil, "hub: no signal")
@@ -1392,6 +1434,7 @@ case("game: Wilds' battle music: hook START / END, mute with Wilds' own END acti
     eq(game.music_battle(), "outro", "end")
     extra_singletons["app.SoundMusicManager"] = nil
     b.bm, b.act = nil, {}
+    game.OUTRO_HOLD_S, game.RESUME_S = hold0, resume0
 end)
 
 case("main: no allocation in the idle frame loop", function()
@@ -1460,6 +1503,11 @@ case("hud_full_rate: lifts the d2d plugin's redraw limit every frame while on, l
     d2d.detail = { set_max_updaterate = function(r) rates[#rates + 1] = r; D.live = r end,
         get_max_updaterate = function() return D.live end }
     S.v.hud_full_rate = true
+    local q0 = game.in_quest
+    game.in_quest = false
+    frames(3)
+    eq(#rates, 0, "hub (no quest, no rank, no DT): never lifted (2026-12-16, hub fps report)")
+    game.in_quest = true
     frames(3)
     eq(#rates, 3, "default 60: lifted once per frame"); eq(rates[3], 1000, "to 1000 (every frame)")
     D.cfg, D.live = 240, 240; frames(3)        -- (the slider moved; the d2d draw applied it)
@@ -1477,6 +1525,7 @@ case("hud_full_rate: lifts the d2d plugin's redraw limit every frame while on, l
     d2d.detail = nil
     for _ = 1, 2 do now_t = now_t + 1 / 60; for _, f in ipairs(frame_fns) do f() end end
     check(true, "a throwing or missing setter is harmless")
+    game.in_quest = q0
 end)
 
 case("party bars watchdog: Wilds' gauges are hidden only while ours draw; setting off, a failure and a broken frame() give them back", function()
@@ -1566,6 +1615,7 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     check(R.dt.on, "3+ bars: on"); check(math.abs(R.s.mp - 45.0) < 0.5, "cost 15 (got " .. R.s.mp .. ")")
     eq(played_last(), "dhw/dt/vergil/on.flac", "on cue")
     check(R.dt_view.on and R.dt_view.t_on > 0, "view says on")
+    eq(game.key_block.vk, 0x41, "DT on: the key is blocked from the game")
     local g0 = R.s.mp
     step(60)
     check(R.dt.on and R.s.mp < g0 - 4.0 and R.s.mp > g0 - 6.5, "drains about 5 per second (" .. g0 .. " -> " .. R.s.mp .. ")")
@@ -1573,8 +1623,10 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     check(R.dt.on, "no press while the REFramework menu is open")
     -- cart ends it and keeps the gauge
     local mp = R.s.mp
+    game.bgm.reported = "combat"   -- 0.2.1: a cart forgets the reported battle state so a fight still on re-engages
     act(9, 1, "app.PlayerCommonAction.cDieFront"); step(2)
     check(not R.dt.on, "cart ends DT"); eq(R.dt.last_end, "cart", "cause cart")
+    eq(game.bgm.reported, nil, "cart: the reported battle state is cleared (0.2.1)")
     check(R.s.mp > 0, "the gauge is kept through a cart"); act(3, 9, "app.Wp03Action.cSlash1"); step(2)
     -- the cooldown, then on again; quest edge ends it silently
     step(70)
@@ -1583,7 +1635,9 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     playing = true; step(16)
     check(not R.dt.on, "quest start ends DT"); eq(R.dt.last_end, "quest", "cause quest")
     eq(#audio.played, n, "no off sound for a scene change")
+    eq(game.in_quest, true, "in a quest")
     playing = false; step(80)
+    eq(game.in_quest, false, "a quest left without the end screen: in_quest false (0.2.1)")
     -- the master hunter object changes
     R.s.mp = 80.0; step(1); key_down = true; step(1); key_down = false; check(R.dt.on, "on")
     game.addr = "another hunter"; step(1)
@@ -1596,12 +1650,23 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     eq(played_last(), "dhw/dt/vergil/off.flac", "off cue")
     step(80)
     R.s.mp = 80.0; step(1); key_down = true; step(1); key_down = false; check(R.dt.on, "on")
+    game.pad_block.combo = 2048 | 64   -- 0.2.1: a combo / key left blocked must be released when DT goes off
     S.v.dt_on = false; step(1)
     check(not R.dt.on, "setting off ends DT"); eq(R.dt.last_end, "disabled", "cause disabled"); eq(R.dt_view.visible, false, "gauge hidden")
+    eq(game.pad_block.combo, 0, "DT off: the pad combo is no longer blocked (0.2.1)")
+    eq(game.key_block.vk, 0, "DT off: the key is no longer blocked (0.2.1)")
     S.v.dt_on = true; step(80)
     R.s.mp = 80.0; step(1); key_down = true; step(1); key_down = false; check(R.dt.on, "on")
+    eq(game.key_block.vk, 0x41, "DT on again: blocked again")
+    check(game.active == true, "the mod is enabled: the hit hooks are active (0.2.1)")
     S.v.enabled = false; step(1)
-    check(not R.dt.on, "mod off ends DT"); S.v.enabled = true; step(2)
+    check(not R.dt.on, "mod off ends DT"); eq(game.key_block.vk, 0, "mod off: the key is released too (0.2.1)")
+    eq(game.active, false, "mod off: the hit hooks are told to do nothing (0.2.1)")
+    local hits0, taken0 = game.stats.hits, game.stats.taken
+    hit(80, 4242); taken(); step(1)
+    eq(game.stats.hits, hits0, "mod off: the hit hook returns at once"); eq(game.stats.taken, taken0, "mod off: the damage hook too")
+    S.v.enabled = true; step(2)
+    eq(game.active, true, "mod back on: hooks active")
     -- hud_show off hides the gauge; the HUD callbacks draw it only while visible
     S.v.hud_show = false; step(2)
     eq(R.dt_view.visible, false, "hud_show off: no gauge")

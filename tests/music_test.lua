@@ -255,6 +255,116 @@ case("library: scan finds the known ids, sorted in the known order; glob results
     eq(env2.P.lib.list[1].id, "nero", "known order first")
 end)
 
+-- ------------------------------------------------------------------ 0.2.1 fixes (synthetic: no extracted files needed)
+
+case("0.2.1: an outro is ignored unless a fight is on (cart / quest end, silence, idle)", function()
+    local P = new_env().P
+    music.set_battle(P, "outro"); eq(P.want, "off", "idle: ignored")
+    P.want, P.state = "silence", "off"
+    music.set_battle(P, "outro"); eq(P.want, "silence", "after a cart / quest end: ignored")
+    music.set_battle(P, "pre"); eq(P.want, "pre", "pre still works")
+    music.set_battle(P, "outro"); eq(P.want, "outro", "an outro after a fight that was starting")
+    P.want, P.state = "combat", "combat"
+    music.set_battle(P, "outro"); eq(P.want, "outro", "an outro after combat")
+end)
+
+-- a library whose manifests pass the scan but only those with a `switch` can be built (build_track needs one)
+local function build_env(good, opts)
+    opts = opts or {}
+    opts.load_json = function(rel)
+        local id = rel:match("music/([^/]+)/manifest.json")
+        local m = { format = "dhw-music-1", title = "T " .. id, nodes = {}, states = {}, type = "dynamic" }
+        if good[id] then m.switch = {} end
+        return m
+    end
+    opts.rng = opts.rng or function() return 0.0 end
+    local env = new_env(opts)
+    music.scan_all(env.P)
+    return env
+end
+
+case("0.2.1: a track that can't be built is marked bad, logged once, and Random picks another", function()
+    local env = build_env({ dante = true })
+    local P = env.P
+    P.theme, P.pool = "random", { "nero", "dante" }
+    music.set_battle(P, "pre")
+    run_until(env, 0.5)
+    check(P.T ~= nil and P.T.id == "dante", "engaged on the other track: " .. tostring(P.T and P.T.id))
+    eq(P.bad.nero, true, "nero marked bad")
+    local n = 0
+    for _, l in ipairs(env.logs) do if l:find("manifest of nero", 1, true) then n = n + 1 end end
+    eq(n, 1, "logged once")
+    eq(music.pick_track(P), "dante", "pick_track skips the bad id from now on")
+    check(music.can_play(P), "Random with one good track: can play")
+end)
+
+case("0.2.1: a fixed track that can't be built: no music, can_play false (Wilds' own music stays)", function()
+    local env = build_env({ dante = true })
+    local P = env.P
+    P.theme = "nero"
+    check(music.can_play(P), "can play before the first try")
+    music.set_battle(P, "pre")
+    run_until(env, 0.5)
+    check(P.T == nil, "nothing engaged")
+    eq(P.bad.nero, true, "marked bad")
+    check(not music.can_play(P), "can_play false: the game's battle music is not muted")
+    P.theme = "dante"
+    check(music.can_play(P), "another fixed track: can play")
+    P.theme = "random"; P.pool = { "nero" }
+    check(music.can_play(P), "Random still has a good track")
+    for _, e in ipairs(P.lib.list) do P.bad[e.id] = true end
+    check(not music.can_play(P), "every installed track bad: false")
+end)
+
+case("0.2.1: a failed audio clock stops what plays (0.5 s fade) instead of leaving it unmanaged", function()
+    local env = new_env()
+    local P = env.P
+    local stops = {}
+    env.api.stop_at = function(h, t, fade) stops[#stops + 1] = { h, t, fade }; return true end
+    local inst = { state = 2, stems = { { handle = 7 } }, start = 0, entry = 0, exit = 10, dur = 10 }
+    P.T = { id = "x", nodes = {}, head_db = 0 }
+    P.music = { queue = { inst }, name = "music" }
+    P.want, P.state = "combat", "combat"
+    env.api.time = function() error("clock gone") end
+    music.update(P, 1.0, 0, 0.0)
+    eq(P.want, "off", "want off"); eq(P.state, "off", "state off")
+    eq(#stops, 1, "the playing voice got a stop command")
+    near(stops[1][3], 0.5, 1e-9, "0.5 s fade")
+    check(inst.cut ~= nil, "the playing instance is cut (it ends as its voices fade)")
+end)
+
+case("0.2.1: playlist cursor: a group without item_id works (it raised every frame)", function()
+    local P = new_env().P
+    local items = { { mode = "StepSequence", loop = 2, children = { { segment = 5, item_id = 11, loop = 1 }, { segment = 6, item_id = 12, loop = 1 } } },
+        { mode = "StepRandom", avoid_repeat = true, loop = 1, children = { { segment = 7, item_id = 13, loop = 1 }, { segment = 8, item_id = 14, loop = 1 } } } }
+    local cur = music.new_cursor(P, items)
+    local _, s1 = cur(); local _, s2 = cur(); local _, s3 = cur()
+    eq(s1, "5", "the sequence group's first step"); eq(s2, "6", "its second step")
+    check(s3 == "7" or s3 == "8", "then the random group gave a segment")
+    eq(cur(), nil, "and the playlist is over")
+end)
+
+case("0.2.1: the playlist loop stops when a whole pass yields no segment (no hang)", function()
+    local P = new_env().P
+    -- jumping into a parent whose children are all empty groups: nothing ever yields, so the infinite "keep visiting the
+    -- enclosing group" loop must end after one pass (it spun forever before)
+    local parent = { item_id = 10, children = { { item_id = 11, children = {} }, { item_id = 12, children = {} } } }
+    local cur = music.new_cursor(P, { parent }, "11")
+    eq(cur(), nil, "the cursor is over")
+    eq(cur(), nil, "and stays over")
+end)
+
+case("0.2.1: bar_beat: a tempo-less meter falls back to the layer's tempo, then 120", function()
+    local L = { meter = { beats_per_bar = 4 } }
+    local bar, beat = music.bar_beat(L, { seg = { meter = {} } })
+    near(beat, 0.5, 1e-9, "no tempo anywhere: 120 bpm"); near(bar, 2.0, 1e-9, "a bar of 4")
+    L.meter.tempo = 90
+    bar, beat = music.bar_beat(L, { seg = { meter = {} } })
+    near(beat, 60 / 90, 1e-9, "the layer's tempo when the segment's meter has none")
+    bar, beat = music.bar_beat(L, { seg = {} })
+    near(beat, 60 / 90, 1e-9, "no segment meter: the layer's")
+end)
+
 case("library: titles, games and types from the real manifests", function()
     if not HAVE_REAL then skipped = skipped + 1; print("        (skipped: no extracted music)"); return end
     local env = new_env()

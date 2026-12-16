@@ -13,7 +13,11 @@ M.hidden = false          -- we have hidden Wilds' bars and not yet restored the
 M.err = ""
 
 local FAIL_MAX = 60       -- consecutive read exceptions before the feature disables itself
-local HIDE_EVERY, WARN_EVERY, RESOLVE_EVERY, RETRY_EVERY = 60, 10, 300, 60
+-- 2026-12-16 (0.2.1): the scene check / re-resolve / retry intervals are in seconds (they were counted in M.panels calls,
+-- which come from several callers at different rates: bars_frame every frame, boss_frame, dt_game_shows every 0.2 s).
+-- 1/6 s, 5 s and 1 s are the old 10, 300 and 60 calls at 60 fps. HIDE_EVERY stays a call count (hide logic unchanged).
+local HIDE_EVERY, SCENE_EVERY_S, RESOLVE_EVERY_S, RETRY_EVERY_S = 60, 1.0 / 6.0, 5.0, 1.0
+M.clock = os.clock   -- seconds; replaceable (tests)
 local KEEP = "PNL_StateIcons"      -- the buff icons: never hidden
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
@@ -73,7 +77,7 @@ end
 local SM, SMT, GUI_T
 local frame_n = 0
 local scene_addr = nil
-local next_resolve = 0
+local next_resolve, next_check = -math.huge, -math.huge   -- seconds (M.clock)
 -- per bar: root / all / scale / pat (controls), hide = { the PNL_Pat00 children we force invisible }, n
 local P = { h = nil, s = nil, heat = nil, cold = nil, danger = nil, hgauge = nil }
 
@@ -193,13 +197,15 @@ end
 
 local function panels_inner(inp, hide)
     frame_n = frame_n + 1
-    if frame_n % WARN_EVERY == 1 or frame_n >= next_resolve then
+    local now = M.clock()
+    if now >= next_check or now >= next_resolve then
+        next_check = now + SCENE_EVERY_S
         local scene = sdk.call_native_func(SM or sdk.get_native_singleton("via.SceneManager"),
             SMT or sdk.find_type_definition("via.SceneManager"), "get_CurrentScene()")
         local addr = scene and scene:get_address()
-        if frame_n >= next_resolve or addr ~= scene_addr then
+        if now >= next_resolve or addr ~= scene_addr then
             local found = resolve()
-            next_resolve = frame_n + (found and RESOLVE_EVERY or RETRY_EVERY)
+            next_resolve = now + (found and RESOLVE_EVERY_S or RETRY_EVERY_S)
             if found then hide = hide and "now" end
         end
         inp.game_shows = shows()

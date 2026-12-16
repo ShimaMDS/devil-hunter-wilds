@@ -18,6 +18,7 @@ M.hunter, M.addr, M.base = nil, nil, nil
 M.action, M.action_name = nil, nil
 M.reaction, M.alive = nil, true
 M.in_quest = false
+M.active = true   -- 2026-12-16 (0.2.1): set every frame by the main script's frame() (false while the mod is disabled): the hit hooks return at once
 M.damage_pending = false
 M.stats = { hits = 0, taken = 0, ignored_not_master = 0, ignored_not_monster = 0 }
 M.multihit = nil   -- set by the main script: function(hit, attack_data) (multihit.lua), nil = off
@@ -219,6 +220,7 @@ local function owner_is_boss(hit)
 end
 
 local function on_hit_hook(args)
+    if not M.active then return end   -- 2026-12-16 (0.2.1): the mod is disabled: no work in the hook
     if not cb.hit then return end
     local ok, err = pcall(function()
         local hunter = sdk.to_managed_object(args[2])
@@ -273,6 +275,7 @@ M.DAMAGE_WINDOW_S = 0.5
 M.contact_t, M.hp_drop_t, M.last_hp = -100.0, -100.0, nil
 
 local function on_taken_hook(args)
+    if not M.active then return end   -- 2026-12-16 (0.2.1): the mod is disabled: no work in the hook
     local ok, err = pcall(function()
         local hunter = sdk.to_managed_object(args[2])
         if not is_master(hunter) then return end
@@ -437,18 +440,33 @@ local function poll_quest()
     if not mm then return end
     local play = try(mm.call, mm, "get_IsPlayingQuest") == true  -- a failing getter counts as false
     local fin = try(mm.call, mm, "get_IsQuestEndShowing") == true
-    if play and not q_play then M.in_quest = true; if cb.quest_start then cb.quest_start() end end
-    if fin and not q_end then M.in_quest = false; if cb.quest_end then cb.quest_end() end end
+    -- 2026-12-16 (0.2.1): a quest edge or IsPlayingQuest falling forces a re-resolve of the hunter (and its health manager):
+    -- the cache was kept across loads (a stale hunter for up to 2 s, or longer on a failed lookup).
+    local function drop_hunter()
+        last_resolve = -100.0
+        M.hunter, M.addr, M.base, M.health_mgr = nil, nil, nil, nil
+    end
+    if play and not q_play then drop_hunter(); M.in_quest = true; if cb.quest_start then cb.quest_start() end end
+    if fin and not q_end then drop_hunter(); M.in_quest = false; if cb.quest_end then cb.quest_end() end end
+    -- 2026-12-16 (0.2.1): a quest left without the end screen (abandon / return) never set in_quest false; no quest_end here
+    if q_play and not play then drop_hunter(); M.in_quest = false end
     q_play, q_end = play, fin
 end
 
 -- Other real people in the session (game-facts: their hunters' GameObjects are "Player_Replica_N"; isMultiplay is also
 -- true with AI support hunters only, so it can't be used). Counted by name, so AI support hunters never count.
 M.others = 0
+M.PEOPLE_FULL_EVERY = 10   -- polls (of 60 frames): a full recount at least this often even if the count is unchanged
+local people_n, people_polls = -1, 0
 local function poll_people()
     local pm = sdk.get_managed_singleton("app.PlayerManager")
-    if not pm then M.others = 0; return end
+    if not pm then M.others, people_n = 0, -1; return end
     local n = tonumber(try(pm.call, pm, "get_InstancedPlayerNum")) or 0
+    -- A full Grand Hub has many players and the walk below makes 4 calls each (a once-a-second spike; a player
+    -- reported hub fps loss, 2026-12-16): walk only when the count changed, or every PEOPLE_FULL_EVERY polls.
+    people_polls = people_polls + 1
+    if n == people_n and people_polls < M.PEOPLE_FULL_EVERY then return end
+    people_n, people_polls = n, 0
     local count = 0
     -- Only the slots the game reports: getInstancedPlayer(i) past InstancedPlayerNum is an access violation inside the
     -- game (REFramework catches it; 3 per second with the old max(n, 4), suspected in a stuck quest load 2026-12-09).
@@ -500,16 +518,33 @@ local bgm = {
 }
 M.bgm = bgm
 
--- Pure (tested): the music signal for this frame from the battle facts. st = { reported, seen_n, engage_t }, updated in
--- place. Returns "pre" | "combat" | "outro" | nil (no change).
-function M.battle_signal(st, battle, start_n, hit, t, combat_after)
+-- Story fights (the user, 2026-12-16): the music went back to its intro again and again until the monster ran away,
+-- then behaved. Likely Wilds ending and restarting the battle music during the scripted fight (END / START, or the
+-- IsBattle flag dropping), each START a fresh engage. So a drop only becomes an outro after OUTRO_HOLD_S, and a fight
+-- that comes back within RESUME_S of an outro carries on in combat instead of restarting the track.
+M.OUTRO_HOLD_S = 2.0
+M.RESUME_S = 15.0
+
+-- Pure (tested): the music signal for this frame from the battle facts. st = { reported, seen_n, engage_t, drop_t,
+-- out_t }, updated in place. Returns "pre" | "combat" | "outro" | nil (no change).
+function M.battle_signal(st, battle, start_n, hit, t, combat_after, hold, resume)
+    hold = hold or M.OUTRO_HOLD_S
+    resume = resume or M.RESUME_S
     if battle then
+        st.drop_t = nil   -- back within the hold: the drop never happened
         if st.reported == nil or st.reported == "outro" or start_n ~= st.seen_n then
             if st.reported == "pre" or st.reported == "combat" then  -- a new START mid-fight (Seikret chase): keep going
                 st.seen_n = start_n
                 return nil
             end
-            st.reported, st.seen_n, st.engage_t = "pre", start_n, t
+            st.seen_n = start_n
+            -- no_resume: a monster was killed or captured in that fight, so this is a new one (the user's side note
+            -- 2026-12-16: back-to-back fights must still start from the top with a new pick)
+            if st.reported == "outro" and st.out_t and resume > 0 and t - st.out_t <= resume and not st.no_resume then
+                st.reported = "combat"   -- the same fight resuming: no intro again
+                return "combat"
+            end
+            st.reported, st.engage_t, st.no_resume = "pre", t, nil
             return "pre"
         end
         if st.reported == "pre" and (hit or t - st.engage_t >= combat_after) then
@@ -520,10 +555,24 @@ function M.battle_signal(st, battle, start_n, hit, t, combat_after)
     end
     st.seen_n = start_n
     if st.reported == "pre" or st.reported == "combat" then
-        st.reported = "outro"
+        st.drop_t = st.drop_t or t
+        if t - st.drop_t < hold then return nil end
+        st.reported, st.out_t, st.drop_t = "outro", t, nil
         return "outro"
     end
     return nil
+end
+
+-- The main script calls this while the selected monster is dead or captured: the fight it belonged to won't resume.
+function M.music_no_resume()
+    if not bgm.no_resume and (bgm.reported == "pre" or bgm.reported == "combat" or bgm.reported == "outro") then
+        bgm.no_resume = true
+        if log and log.info then log.info("[DHW] music signal: monster down, next fight starts fresh") end
+    end
+end
+
+local function blog(msg)   -- battle-music diagnostics: a few lines per fight
+    if log and log.info then log.info(("[DHW] music signal: %s (t %.1f)"):format(msg, M.t or 0)) end
 end
 
 local function battle_manager()
@@ -569,8 +618,10 @@ local function on_battle_action(args)
     local st = sdk.to_int64(args[3]) & 0xFFFFFFFF
     if st == M.BGM_START then
         bgm.battle, bgm.start_n, bgm.silenced = true, bgm.start_n + 1, false
+        blog("Wilds battle START #" .. bgm.start_n)
     elseif st == M.BGM_END then
         bgm.battle, bgm.silenced = false, false
+        blog("Wilds battle END")
     end
 end
 
@@ -591,8 +642,8 @@ local function poll_battle_flag()
     if not okb or not bm then bgm.bm = nil; return end
     local ok, ib = pcall(bm.call, bm, "get_IsBattle")
     if not ok then bgm.bm = nil; return end
-    if ib == true and not bgm.battle then bgm.battle, bgm.start_n = true, bgm.start_n + 1
-    elseif ib == false and bgm.battle then bgm.battle, bgm.silenced = false, false end
+    if ib == true and not bgm.battle then bgm.battle, bgm.start_n = true, bgm.start_n + 1; blog("IsBattle poll -> true")
+    elseif ib == false and bgm.battle then bgm.battle, bgm.silenced = false, false; blog("IsBattle poll -> false") end
 end
 
 -- Called every frame by the main script. want_silence: our music is on and can play. Mutes Wilds' battle music while
@@ -612,11 +663,16 @@ end
 function M.music_battle()
     if not hook_battle_music() then return nil end
     poll_battle_flag()
-    if frame_n - bgm.last_frame > 1 then bgm.reported = nil end
+    if frame_n - bgm.last_frame > 1 then
+        if bgm.reported then blog("frame gap of " .. (frame_n - bgm.last_frame) .. ": re-sync") end
+        bgm.reported, bgm.drop_t, bgm.out_t, bgm.no_resume = nil, nil, nil, nil
+    end
     bgm.last_frame = frame_n
     if bgm.reported == nil and not bgm.battle then return nil end
+    local was = bgm.reported
     local r = M.battle_signal(bgm, bgm.battle, bgm.start_n, bgm.hit, M.t, M.COMBAT_AFTER_S)
     if r == "pre" then bgm.hit = false end
+    if r then blog(r .. (r == "combat" and was == "outro" and " (resumed)" or "")) end
     return r
 end
 

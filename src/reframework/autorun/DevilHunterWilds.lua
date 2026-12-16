@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "0.2"
+local VERSION = "0.2.1"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -232,6 +232,9 @@ local function on_cart()
     charge_hold.on = false
     if dts and dts.on then DT.stop(dts, "cart") end   -- the gauge is kept (the core's cart keeps the meters)
     if MP then music.end_battle(MP) end   -- the music fades out (1.5 s) even when the style rules are off
+    -- 2026-12-16 (0.2.1): forget the reported battle state so a fight that is still on re-engages on the next frame (the rest
+    -- of the fight after a cart was silent: game.lua's battle_signal saw "no change")
+    if game.bgm then game.bgm.reported = nil end
     if not S.v.enabled or not R.core then return end
     R.core.cart(R.s)
     score.reset(sc)
@@ -245,6 +248,9 @@ local fight_phase = 0
 local function on_quest_edge()
     charge_hold.on = false
     phase_of, phase_n, fight_phase = {}, 0, 0
+    -- 2026-12-16 (0.2.1): the monster bar's state (cache, selection, last hit) does not carry over between quests
+    if KG then pcall(KG.reset) end
+    game.boss_hit, game.boss_hit_t = nil, nil
     if dts and dts.on then DT.stop(dts, "quest") end   -- before the meters reset
     if MP then music.end_battle(MP) end
     if not R.core then return end
@@ -352,6 +358,7 @@ local scan_wait = 120
 -- go up by 100%". Set once the plugin answers (it may load after this script); older plugins have no such call.
 local OUTPUT_GAIN = 2.0
 local out_gain_set = false
+local out_gain_retry_t = nil   -- 2026-12-16 (0.2.1): after a failed call, the earliest time to try again (10 s)
 local audio_old = false   -- the plugin has no set_output_gain (< 1.2.1): music and announcer at half level, no limiter
 local function output_gain()
     if out_gain_set then return end
@@ -362,10 +369,17 @@ local function output_gain()
         ilog("DevilHunterWildsAudio.dll is older than 1.2.1 (no set_output_gain): music and announcer play at half level")
         return
     end
+    local now = os.clock()
+    if out_gain_retry_t and now < out_gain_retry_t then return end
     local ok, res = pcall(d.set_output_gain, OUTPUT_GAIN)
-    out_gain_set = true
-    if ok and res == true then ilog(("audio output gain x%.1f (limited at -1 dBFS)"):format(OUTPUT_GAIN))
-    else elog("audio output gain failed: " .. tostring(ok and res or res)) end
+    if ok and res == true then
+        out_gain_set = true
+        ilog(("audio output gain x%.1f (limited at -1 dBFS)"):format(OUTPUT_GAIN))
+    else
+        -- 2026-12-16 (0.2.1): marked done only on success (one failure left the music at half level for the session): retry in 10 s
+        out_gain_retry_t = now + 10.0
+        elog("audio output gain failed: " .. tostring(ok and res or res))
+    end
 end
 
 local MUSIC_RUSH_HP = 0.30   -- Silver Bullet's final rush below this share of the monster's health
@@ -400,6 +414,8 @@ local function music_frame(t, v, enabled)
         local b = game.music_battle()   -- called every frame while on (a gap re-syncs it)
         if b ~= nil and not testing then music.set_battle(MP, b) end
     end
+    -- a monster down (dead / captured): its fight won't resume after the outro (game.battle_signal's RESUME_S)
+    if on and not testing and kinp.ok and kinp.dead then game.music_no_resume() end
     if on and not testing and kinp.ok and not S.test.boss then
         -- Silver Bullet's phase: enraged -> Devil Trigger, below MUSIC_RUSH_HP -> rush; neither goes back this fight
         local id = kinp.id
@@ -732,18 +748,23 @@ local function dt_frame(t, dt, active)
     if not (DT and dts) then return end
     local v = S.v
     dtv.now = t
-    if HDT and HDT.place and t >= dt_anchor.next_t then
-        dt_anchor.next_t = t + 1.0
-        local ok = pcall(read_dt_anchor)
-        if not ok then dt_anchor.next_t = t + 10.0 end   -- try again later; the old anchor (or the % formula) stays
-    end
     if not (active and v.dt_on) then
+        -- 2026-12-16 (0.2.1): the button blocks are released here too; they were only set below, so the last combo / key
+        -- stayed blocked after DT or the mod was switched off (RB+X never used an item).
+        if game.pad_block then game.pad_block.combo = 0 end
+        if game.key_block then game.key_block.vk = 0 end
         if dts.on then DT.stop(dts, "disabled") end
         if dfx then DE.update(dfx, game.hunter, false, false, t, 0, false, DE.ARMOUR_ROUTE) end   -- every effect off, this frame
         if daura then DA.update(daura, game.hunter, true, false, t) end   -- the aura off
         if dwp then DW.update(dwp, game.hunter, nil, nil, false, dt, nil, v, nil) end   -- the weapon effects off
         dtv.visible, dtv.on = false, false
         return
+    end
+    -- 2026-12-16 (0.2.1): the anchor read (a findGameObject once a second) only runs while DT is active, not in menus / the hub
+    if HDT and HDT.place and t >= dt_anchor.next_t then
+        dt_anchor.next_t = t + 1.0
+        local ok = pcall(read_dt_anchor)
+        if not ok then dt_anchor.next_t = t + 10.0 end   -- try again later; the old anchor (or the % formula) stays
     end
     local s = R.s
     if game.addr ~= dt_addr then
@@ -813,6 +834,7 @@ local function frame()
 
     local v = S.v
     if R.rules ~= v.rules then rebuild() end
+    game.active = (v.enabled and R.core) and true or false   -- 2026-12-16 (0.2.1): the hit hooks do nothing while the mod is disabled
     if not v.enabled or not R.core then
         game.multihit = nil
         cur_view = nil
@@ -836,7 +858,11 @@ local function frame()
     -- README's "smoother HUD" tip automatic). Off: we stop setting it and the d2d script's own value is back at its next draw.
     -- The limit is shared by every d2d mod, so only the default 60 is lifted: the d2d script re-applies its slider value in
     -- every draw, so reading it here sees the player's choice live, and any other value (raised or lowered) is left alone.
-    if v.hud_full_rate then
+    -- Only while our HUD has something to show (a quest, a rank, Devil Trigger): in the hub the lift made every d2d mod
+    -- redraw every frame for nothing (render thread; a player reported hub fps loss, 2026-12-16). Not lifting = the
+    -- d2d script's own rate is back at its next draw.
+    local hud_busy = game.in_quest or (cur_view and (cur_view.rank or 0) > 0) or (dts and dts.on)
+    if v.hud_full_rate and hud_busy then
         local det = d2d and d2d.detail
         if det and det.set_max_updaterate and det.get_max_updaterate then
             local ok, cur = pcall(det.get_max_updaterate)
@@ -847,7 +873,7 @@ local function frame()
     R.d2d_rate = d2d_rate
     bars_safe(t, v.bars_on)
     party_safe(t, v.party_bars_on)
-    boss_safe(t, v.boss_on, (v.music_on and v.music_phase_follow ~= "rank") or (v.dt_on and v.dt_drain_combat_only))
+    boss_safe(t, v.boss_on, v.music_on or (v.dt_on and v.dt_drain_combat_only))   -- music: phases, and a kill ends resumes
     game.multihit = v.multihit_fair and mh_apply or nil
 
     local core, s = R.core, R.s
@@ -1231,6 +1257,9 @@ end)
 re.on_script_reset(function()
     if mouse.saved ~= nil then mouse_free_safe(false) end   -- the camera's mouse mode back
     if KG then pcall(KG.reset) end
+    -- 2026-12-16 (0.2.1): the button blocks off with the script (a stale combo / key stayed blocked until the next frame set it)
+    if game.pad_block then game.pad_block.combo = 0 end
+    if game.key_block then game.key_block.vk = 0 end
     if BG then pcall(BG.restore) end            -- give Wilds its health and stamina bars back
     if PG then pcall(PG.restore) end            -- and its party gauges
     if MP then pcall(music.shutdown, MP) end   -- stops and unloads every music stream

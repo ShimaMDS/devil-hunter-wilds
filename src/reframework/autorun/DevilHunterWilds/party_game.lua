@@ -146,10 +146,12 @@ end
 
 local function read_inner(rows)
     frame_n = frame_n + 1
-    if frame_n % SCENE_EVERY == 1 or frame_n >= next_resolve or not G.comp then
+    -- No `or not G.comp` here (until 2026-12-16 it was): with the party panel absent (hub) that searched the scene
+    -- every frame and bypassed RETRY_EVERY; a missing panel is retried on next_resolve like anything else.
+    if frame_n % SCENE_EVERY == 1 or frame_n >= next_resolve then
         local scene = find_scene()
         local addr = scene and scene:get_address()
-        if frame_n >= next_resolve or addr ~= scene_addr or not G.comp then
+        if frame_n >= next_resolve or addr ~= scene_addr then
             local found = resolve()
             next_resolve = frame_n + (found and RESOLVE_EVERY or RETRY_EVERY)
         end
@@ -179,7 +181,8 @@ function M.read(rows)
     local ok, err = pcall(read_inner, rows)
     if ok then fails = 0; return true end
     for i = 1, MAX_ROWS do rows[i].ok = false; row_ok[i] = false end
-    G.comp = nil            -- look the GUI up again next frame
+    G.comp = nil            -- look the GUI up again next frame (an error only: a merely absent panel waits RETRY_EVERY)
+    next_resolve = 0
     fails = fails + 1
     if fails >= FAIL_MAX then
         M.failed = true

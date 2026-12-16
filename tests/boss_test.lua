@@ -416,6 +416,29 @@ case("read: picks the monster, fills the input, extrapolates the tired timer, dr
     BG.src.lock = function() return nil end
 end)
 
+case("0.2.1: the per-monster cache is pruned (60 s) even with no monster selected; reset forgets everything", function()
+    local E = fake_enemy(31, 500.0, 600.0)
+    BG.src.combat = function() return nil end
+    BG.src.hit = function() return nil end
+    BG.src.lock = function() return E, nil end
+    BG.reset()
+    local inp = {}
+    for k = 1, 11 do BG.read(inp, 300.0 + k / 60) end
+    eq(BG.cache_size(), 1, "the monster is cached")
+    BG.src.lock = function() return nil end
+    for k = 1, 11 do BG.read(inp, 310.0 + k / 60) end
+    eq(inp.ok, false, "no monster selected")
+    eq(BG.cache_size(), 1, "still cached 10 s later (inside the 60 s)")
+    for k = 1, 11 do BG.read(inp, 400.0 + k / 60) end
+    eq(BG.cache_size(), 0, "pruned although nothing is selected (it was skipped by the early return)")
+    BG.src.lock = function() return E, nil end
+    for k = 1, 11 do BG.read(inp, 500.0 + k / 60) end
+    eq(BG.cache_size(), 1, "cached again")
+    BG.reset()
+    eq(BG.cache_size(), 0, "reset (called at every quest edge by the main script) empties it")
+    BG.src.lock = function() return nil end
+end)
+
 case("capture without lock-on: the last-hit monster with HP left counts as dead (its own browser), drains and goes", function()
     local E = fake_enemy(21, 900.0, 6000.0)
     local real_hit = REAL_SRC_HIT

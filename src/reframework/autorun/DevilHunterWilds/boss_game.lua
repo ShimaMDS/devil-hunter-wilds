@@ -350,6 +350,11 @@ end
 local source_of = "none"
 local function reselect(now)
     if scene_changed() then M.reset() end
+    -- 2026-12-16 (0.2.1): the 60 s cache prune runs before the early returns below (it was skipped with no monster selected
+    -- or while a dying one stayed up, so entries of earlier monsters kept their objects alive)
+    for k, e in pairs(cache) do
+        if e ~= cur and now - e.used > FORGET_S then cache[k] = nil end
+    end
     local enemy, browser, why = M.select(now)
     if cur and cur_dead_t and now - cur_dead_t < DEAD_KEEP_S then return end   -- the dying monster stays up
     if not enemy then
@@ -366,9 +371,6 @@ local function reselect(now)
     end
     if cur then cur.used = now end
     source_of = why
-    for k, e in pairs(cache) do
-        if e ~= cur and now - e.used > FORGET_S then cache[k] = nil end
-    end
 end
 
 local fails = 0

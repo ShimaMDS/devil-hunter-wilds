@@ -531,6 +531,11 @@ sdk = {
     call_native_func = function() return scene_obj end,
 }
 local BG = require("DevilHunterWilds.bars_game")
+-- 0.2.1: the scene check / re-resolve intervals are in seconds (BG.clock); the tests step 0.1 s per panels call
+local fake_t = 0.0
+BG.clock = function() return fake_t end
+local real_panels = BG.panels
+BG.panels = function(inp, hide) fake_t = fake_t + 0.1; return real_panels(inp, hide) end
 
 case("bars_game panels: force-hides every child of PNL_Pat00 except the buff icons, never touches Visible, restores", function()
     local inp = {}
@@ -596,6 +601,24 @@ case("bars_game: a control we lost track of (another GUI instance after a re-res
     for _, T in ipairs({ old, TREE.h, TREE.s }) do
         for _, k in ipairs(T.kids) do check(not k.force, k.name .. " cleared, old instance included") end
     end
+end)
+
+case("bars_game: the scene check is on the clock, not on the call count (0.2.1)", function()
+    local inp = {}
+    BG.restore()
+    real_panels(inp, true); fake_t = fake_t + 0.2; real_panels(inp, true)   -- settled in the current scene
+    local finds = 0
+    local old_call = scene_obj.call
+    scene_obj.call = function(self, m, name) finds = finds + 1; return old_call(self, m, name) end
+    scene_id = "scene4"
+    for _ = 1, 30 do real_panels(inp, false) end   -- 30 calls in the same instant: one scene check at most, no more
+    check(finds <= 4, "calls at the same instant don't each re-check (resolve looks up two panels): " .. finds)
+    fake_t = fake_t + 0.2                           -- a slow caller (0.2 s apart) still sees the next scene change
+    scene_id = "scene5"; finds = 0
+    real_panels(inp, false)
+    check(finds >= 2, "a slow caller re-resolves on a scene change within 1/6 s")
+    scene_obj.call = old_call
+    BG.restore()
 end)
 
 case("bars_game.read: fills the input table, caches objects per hunter, fails soft", function()

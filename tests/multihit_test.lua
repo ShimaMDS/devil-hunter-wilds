@@ -51,6 +51,35 @@ case("credit: one frame minus one 240 fps frame, 0 at 240 fps and above, hitches
     eq(MH.credit(nil), 0.0, "no dt")
 end)
 
+case("apply: a failed init is not retried on every hit, only after 10 s (0.2.1)", function()
+    DT = 1.0
+    local now, inits = 100.0, 0
+    MH.clock = function() return now end
+    local good_typeof = sdk.typeof
+    sdk.typeof = function() inits = inits + 1; return nil end   -- init fails
+    local hit, ad = setup({ { 7, 0, 0.0 } }, 7, 6.0)
+    eq(MH.apply(hit, ad), 0, "init failed")
+    eq(inits, 1, "tried once")
+    for _ = 1, 5 do MH.apply(hit, ad) end
+    eq(inits, 1, "not retried per hit")
+    now = 111.0
+    MH.apply(hit, ad)
+    eq(inits, 2, "retried after 10 s")
+    sdk.typeof = good_typeof
+    now = 125.0
+    eq(MH.apply(hit, ad), 1, "works once init succeeds")
+end)
+
+case("apply: the loop stops at the real array size (0.2.1)", function()
+    DT = 1.0
+    local hit, ad, e = setup({ { 7, 0, 0.0 }, { 7, 0, 0.0 }, { 7, 0, 0.0 } }, 7, 6.0)
+    local rb = hit:call("get_DamageOwner"):call("getComponent(System.Type)"):get_field("_HitCacheBuffer")
+    local buf = rb:get_field("_Buffer")
+    buf.get_size = function() return 2 end
+    eq(MH.apply(hit, ad), 2, "_Size says 3 but the array holds 2")
+    near(e[2].f._TimerOver, 0.0, "the third entry untouched")
+end)
+
 case("apply: credits only this attack's entries at their first tick", function()
     DT = 1.0
     local hit, ad, e = setup({ { 7, 0, 0.0 }, { 7, 3, -0.2 }, { 8, 0, 0.0 }, { 7, 0, -0.1 } }, 7, 6.0)

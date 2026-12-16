@@ -25,7 +25,10 @@ function M.credit(dt, interval)
     return c
 end
 
+M.INIT_RETRY_S = 10.0
+M.clock = os.clock   -- replaceable (tests)
 local T_HC, DT_M
+local init_failed_t = nil
 local function init()
     T_HC = sdk.typeof("app.HitController")
     local app = sdk.find_type_definition("via.Application")
@@ -39,7 +42,13 @@ function M.apply(hit, ad)
     if ad == nil then return 0 end
     local interval = ad:get_field("_MultiHitTimer")
     if type(interval) ~= "number" or interval <= 0 then return 0 end
-    if not T_HC and not init() then return 0 end
+    if not T_HC then
+        -- 2026-12-16 (0.2.1): a failed init is remembered and retried after 10 s, not on every hit
+        local now = M.clock()
+        if init_failed_t and now - init_failed_t < M.INIT_RETRY_S then return 0 end
+        if not init() then init_failed_t = now; return 0 end
+        init_failed_t = nil
+    end
     local c = M.credit(DT_M:call(nil), interval)
     if c <= 0 then return 0 end
     local rt = ad:get_field("_RuntimeData")
@@ -51,6 +60,11 @@ function M.apply(hit, ad)
     local buf = rb and rb:get_field("_Buffer")
     local size = rb and rb:get_field("_Size") or 0
     if buf == nil then return 0 end
+    -- 2026-12-16 (0.2.1): never past the real array (a stale _Size would read outside it)
+    if type(buf.get_size) == "function" then
+        local real = tonumber(buf:get_size())
+        if real and real < size then size = real end
+    end
     local n = 0
     for i = 0, size - 1 do
         local e = buf:get_element(i)

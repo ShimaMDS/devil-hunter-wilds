@@ -87,7 +87,9 @@ local function make_gui(row_opts)
     local root = ctrl("RootWindow", { all })
     local view = ctrl("view", {}); view.root = root
     local gui = { call = function(_, m) if m == "get_View" then return view end error("no " .. m) end }
-    local go = { drawself = true, call = function(self, m, t)
+    local go = { drawself = true, valid = true, call = function(self, m, t)
+        if m == "get_Valid" then return self.valid end   -- 2026-12-16: false once an area load destroyed it
+        if not self.valid then error("access violation: a destroyed GUI was called") end
         if m == "get_DrawSelf" then return self.drawself
         elseif m == "getComponent(System.Type)" then
             if t == "app.GUI020011" then return comp elseif t == "via.gui.GUI" then return gui end
@@ -209,6 +211,16 @@ case("read: the GUI is cached, found again after a scene change, and a missing G
     for _ = 1, 12 do PG.read(rows) end
     eq(PG.rows, 0, "no GUI: no rows"); eq(rows[1].ok, false, "ok false")
     check(not PG.failed, "not a failure")
+    -- 2026-12-16: an area load destroys the panel while the scene stays the same: no call into it, no failure, and the
+    -- next panel is found on the retry (the stub GameObject errors on any call once invalid)
+    rows = reset_gui(THREE)
+    PG.read(rows); eq(PG.rows, 3, "found again")
+    GUI.go.valid = false
+    for _ = 1, 5 do PG.read(rows) end
+    eq(PG.rows, 0, "destroyed: no rows"); check(not PG.failed, "destroyed: not a failure")
+    GUI = make_gui(THREE)
+    for _ = 1, 70 do PG.read(rows) end
+    eq(PG.rows, 3, "a new panel is found on the retry")
 end)
 
 case("read: repeated exceptions disable the feature once, log once, and retry re-enables", function()
@@ -323,7 +335,11 @@ d2d = {
 }
 local BM = require("DevilHunterWilds.bars_model")
 local HB = require("DevilHunterWilds.hud_bars")
+-- 0.2.2: images load through images.lua: no index (every path as itself), every set loaded now
+local IM = require("DevilHunterWilds.images")
+IM.set_index(nil)
 HB.init()
+IM.preload()
 local function party_models(vals)
     local sts, inps = {}, {}
     for i = 1, 4 do

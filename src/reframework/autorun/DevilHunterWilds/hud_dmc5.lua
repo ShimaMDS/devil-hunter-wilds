@@ -53,22 +53,33 @@ local KYAW = {                                      -- start value differs per r
 local LETTER_IN_END = 18        -- frames
 local FPS = 60
 
--- loaded images (filled by init); nil entries are skipped when drawn
+-- Images: registered by M.init with the image manager (images.lua, 0.2.2, 2026-12-16: all of them at startup cost ~1.9 GB
+-- of VRAM) and loaded only while the main script wants their set (in a fight with the HUD on; since step 2 only the ranks
+-- around the current one); until then, and after a free, the entries are nil. nil entries are skipped when drawn.
+local IM = require("DevilHunterWilds.images")
 local fill_img = {}    -- fill_img[rank][step 0..10]
 local caut_img = {}    -- caut_img[rank][0|1]  (caution_f000, caution_f030)
 local yaw_img = {}     -- yaw_img[rank][1..13]  (-30..+90 step 10)
 local word_img = {}    -- word_img[rank]
 local rankup_img = {}   -- rankup_img[rank][1..n]: the rank-up landing flipbook (effects/rankup_<R>_<NN>.png, 30 fps), counted by probing
 local rankup_n = { 0, 0, 0, 0, 0, 0, 0 }
-local halo_pink_img = nil  -- effects/halo_pink.png
+local single = {}           -- single.halo_pink = effects/halo_pink.png (optional)
 local halo_pink_frames = {} -- effects/halo_pink_00.. (optional)
+local halo_pink_n = 0       -- how many of them exist (an empty frame is a nil entry, so not #halo_pink_frames)
 local halo_img = {}    -- halo_img[1..16]            effects (art\dmc5-hud\pieces\effects), drawn behind the letter
 local burst_img = {}   -- burst_img[1..16]
-local ov_img = {}      -- ov_img[rank][step 1..10][frame 0..7]  animated fill overlay (fill_anim); ~5 MB GPU per rank, all ranks loaded in init (~37 MB)
+local ov_img = {}      -- ov_img[rank][step 1..10][frame 0..7]  animated fill overlay (fill_anim), in the rank's set
 local dis_img = {}     -- dis_img[rank][step 0..11]            caution dissolve (shards)
-local streak_img = {}  -- streak_img[1 blue | 2 gold | 3 gold slanted]
+local streak_img = {}  -- streak_img[rank]: its word streak (one slot per rank, so each rank's set owns its own slot; the
+                       -- ranks sharing a streak share the handle through images.lua's cache)
+local STREAK_FILE = { "streak_blue", "streak_blue", "streak_blue", "streak_blue", "streak_gold", "streak_gold_slant",
+                      "streak_gold_slant" }   -- rank -> file (as STREAK_OF below: blue D..A, gold S, slanted SS SSS)
 local CONTOUR_OF = { 0, 1, 1, 1, 2, 3, 3 }   -- rank -> live contour set (D has none; C B A blue; S yellow; SS SSS orange)
-local loaded, missing = 0, 0
+-- 0.2.2 step 2 (2026-12-16): the rank art is one set per rank (all ranks at once held ~830 images in a fight), so the
+-- main script can keep only the ranks around the current one. Set names per rank (built once: no strings per frame);
+-- the main script's image_wants uses the same names.
+local SET_R, SET_DIS, SET_RANKUP = {}, {}, {}
+for r = 1, 7 do SET_R[r], SET_DIS[r], SET_RANKUP[r] = "style_r" .. r, "style_dis_r" .. r, "style_rankup_r" .. r end
 
 local alpha_ok = true  -- d2d.image takes a 6th alpha argument (probed on first use, falls back if not)
 local flash_ok = true  -- d2d.fill_circle works
@@ -77,69 +88,70 @@ local circle_ok = true -- d2d.circle works (the salmon halo ring of the caution 
 M.now_s = 0                                    -- clock of the current draw (read by the caution pulse)
 local floor, sin, cos, min, max =math.floor, math.sin, math.cos, math.min, math.max
 
-local function load_one(path)
-    local ok, im = pcall(d2d.Image.new, IMG_DIR .. path)
-    if ok and im then
-        loaded = loaded + 1
-        return im
+-- The optional flipbooks' lengths follow what loaded (images.lua's put): frame table -> rank (rank-up art) or "pink"
+local COUNT_OF = {}
+local function seq_put(tbl, k, im, present)
+    local r = COUNT_OF[tbl]
+    if r == nil then return end
+    local n = r == "pink" and halo_pink_n or rankup_n[r]
+    if present then
+        if k > n then n = k end
+    elseif k <= n then
+        n = k - 1                                      -- freed (or gone): the flipbook ends before this frame
     end
-    missing = missing + 1
-    return nil
+    if r == "pink" then halo_pink_n = n else rankup_n[r] = n end
 end
 
--- Optional art (may not exist yet): loaded if present, a missing file is not counted as an error.
-local function load_opt(path)
-    local ok, im = pcall(d2d.Image.new, IMG_DIR .. path)
-    if ok and im then loaded = loaded + 1; return im end
-    return nil
-end
-
--- Loads every image once. Returns loaded, missing counts. Call from d2d.register's init.
+-- Registers the image sets with the image manager (call from d2d.register's init; a device reset calls it again). Loads
+-- nothing itself (0.2.2). Per rank r (0.2.2 step 2): "style_r<r>" = its letters (fill steps, caution), yaw flipbook,
+-- word, streak and fill_anim, the letters first (a rank still loading shows its letter soonest); "style_dis_r<r>" = its
+-- caution dissolve; "style_rankup_r<r>" = its rank-up landing art (only A..SSS have any on disk: the other chains end at
+-- their first frame). Shared: "style_fx" = halo and burst; "style_halo_pink" = the caution halo art.
 function M.init()
-    loaded, missing = 0, 0
+    COUNT_OF = {}
+    local fmt = string.format
     for r = 1, 7 do
         local n = NAMES[r]
-        fill_img[r], caut_img[r], yaw_img[r] = {}, {}, {}
-        for s = 0, 10 do
-            fill_img[r][s] = load_one(string.format(LETTER_DIR .. "letter_%s_f%03d.png", n, s * 10))
-        end
-        caut_img[r][0] = load_one(string.format(LETTER_DIR .. "letter_%s_caution_f000.png", n))
-        caut_img[r][1] = load_one(string.format(LETTER_DIR .. "letter_%s_caution_f030.png", n))
-        for i = 1, 13 do
-            yaw_img[r][i] = load_one(string.format("flipbooks/yaw/letter_%s_yaw_%+04d.png", n, (i - 1) * 10 - 30))
-        end
-        word_img[r] = load_one(string.format("words/word_%s.png", n))
-        dis_img[r], ov_img[r] = {}, {}
-        for i = 0, 11 do dis_img[r][i] = load_one(string.format(LETTER_DIR .. "letter_%s_dissolve_%02d.png", n, i)) end
-        for st = 1, 10 do
-            ov_img[r][st] = {}
-            for f = 0, 7 do ov_img[r][st][f] = load_one(string.format("fill_anim/%s_f%03d_%02d.png", n, st * 10, f)) end
-        end
+        fill_img[r], caut_img[r], yaw_img[r], dis_img[r], ov_img[r] = {}, {}, {}, {}, {}
+        IM.set_slots(SET_R[r], function(add)
+            for s = 0, 10 do add(fill_img[r], s, IMG_DIR .. fmt(LETTER_DIR .. "letter_%s_f%03d.png", n, s * 10)) end
+            add(caut_img[r], 0, IMG_DIR .. fmt(LETTER_DIR .. "letter_%s_caution_f000.png", n))
+            add(caut_img[r], 1, IMG_DIR .. fmt(LETTER_DIR .. "letter_%s_caution_f030.png", n))
+            for i = 1, 13 do
+                add(yaw_img[r], i, IMG_DIR .. fmt("flipbooks/yaw/letter_%s_yaw_%+04d.png", n, (i - 1) * 10 - 30))
+            end
+            add(word_img, r, IMG_DIR .. fmt("words/word_%s.png", n))
+            add(streak_img, r, IMG_DIR .. "words/" .. STREAK_FILE[r] .. ".png")
+            for st = 1, 10 do
+                ov_img[r][st] = {}
+                for f = 0, 7 do add(ov_img[r][st], f, IMG_DIR .. fmt("fill_anim/%s_f%03d_%02d.png", n, st * 10, f)) end
+            end
+        end)
+        IM.set_slots(SET_DIS[r], function(add)
+            for i = 0, 11 do add(dis_img[r], i, IMG_DIR .. fmt(LETTER_DIR .. "letter_%s_dissolve_%02d.png", n, i)) end
+        end)
+        IM.set_slots(SET_RANKUP[r], function(add)   -- as many consecutive frames as exist (none = no effect)
+            rankup_img[r], rankup_n[r] = {}, 0
+            COUNT_OF[rankup_img[r]] = r
+            for i = 0, 119 do
+                add(rankup_img[r], i + 1, IMG_DIR .. fmt("effects/rankup_%s_%02d.png", n, i), "rankup_" .. r)
+            end
+        end, seq_put)
     end
-    streak_img[1] = load_one("words/streak_blue.png")
-    streak_img[2] = load_one("words/streak_gold.png")
-    streak_img[3] = load_one("words/streak_gold_slant.png")
-    for r = 1, 7 do                                    -- rank-up landing art: as many consecutive frames as exist (none = no effect)
-        rankup_img[r], rankup_n[r] = {}, 0
-        for i = 0, 119 do
-            local im = load_opt(string.format("effects/rankup_%s_%02d.png", NAMES[r], i))
-            if not im then break end
-            rankup_n[r] = i + 1
-            rankup_img[r][i + 1] = im
+    IM.set_slots("style_fx", function(add)
+        for i = 1, 16 do
+            add(halo_img, i, IMG_DIR .. fmt("effects/halo_pulse_%02d.png", i - 1))
+            add(burst_img, i, IMG_DIR .. fmt("effects/burst_fire_%02d.png", i - 1))
         end
-    end
-    halo_pink_img = load_opt("effects/halo_pink.png")
-    halo_pink_frames = {}
-    for i = 0, 15 do                                   -- optional pulse frames, as many as the art provides
-        local im = load_opt(string.format("effects/halo_pink_%02d.png", i))
-        if not im then break end
-        halo_pink_frames[#halo_pink_frames + 1] = im
-    end
-    for i = 1, 16 do
-        halo_img[i] = load_one(string.format("effects/halo_pulse_%02d.png", i - 1))
-        burst_img[i] = load_one(string.format("effects/burst_fire_%02d.png", i - 1))
-    end
-    return loaded, missing
+    end)
+    IM.set_slots("style_halo_pink", function(add)
+        halo_pink_frames, halo_pink_n = {}, 0
+        COUNT_OF[halo_pink_frames] = "pink"
+        add(single, "halo_pink", IMG_DIR .. "effects/halo_pink.png", "pink")
+        for i = 0, 15 do                               -- optional pulse frames, as many as the art provides
+            add(halo_pink_frames, i + 1, IMG_DIR .. fmt("effects/halo_pink_%02d.png", i), "pink_frames")
+        end
+    end, seq_put)
 end
 
 
@@ -395,6 +407,10 @@ end
 function M.busy() return cur > 0 or old > 0 or out > 0 end
 
 local TESTING = false                   -- the HUD test forces one rank: no landing effects on its first draw
+-- 0.2.2 step 2 (2026-12-16): a rank's landing art counts only once its set has fully loaded (it is preloaded for the next
+-- rank, but a fast climb can land before it is done): a flipbook cut short by frames still loading would look broken, so
+-- until then the landing plays as without the art (the burst at S and above).
+local function rankup_count(r) return IM.ready(SET_RANKUP[r]) and rankup_n[r] or 0 end
 local function change(to, now, cause)
     local was = cur
     rankup_t0 = -1e9                           -- any rank change cancels a landing flipbook still playing
@@ -438,8 +454,9 @@ local function change(to, now, cause)
     if to > 0 then
         halo_pink = false
         if to > was then halo_t0 = now + 12 / FPS; energy = 1; rank_kick = true end             -- beat flash when the new letter lands (f12)
-        if to >= 5 and rankup_n[to] == 0 then burst_t0 = now + 12 / FPS end   -- S or higher: landing burst at f12 (unless the new art replaces it)
-        if to > was and rankup_n[to] > 0 and not TESTING then rankup_t0, rankup_rank = now + RANKUP_AT + RANKUP_DELAY, to end
+        local rn = rankup_count(to)
+        if to >= 5 and rn == 0 then burst_t0 = now + 12 / FPS end   -- S or higher: landing burst at f12 (unless the new art replaces it)
+        if to > was and rn > 0 and not TESTING then rankup_t0, rankup_rank = now + RANKUP_AT + RANKUP_DELAY, to end
         next_pulse = now + 12 / FPS + PULSE_EVERY
     end
 end
@@ -449,9 +466,13 @@ local sw, sh, ax, ay, pxu = 1920, 1080, 0, 0, 1     -- screen size, anchor px, p
 local K, CAM_D, SWAY_SQUASH, WORD_DELAY, WORD_DY = 56, 4400, true, 1.0, 175
 local FX_ON = true
 
+-- (cx, cy, w, h) = the centre and size of the image's ORIGINAL canvas; a cropped image (0.2.2 step 4, img_crop.lua) is
+-- drawn at its own part of that canvas (IM.place), so it looks exactly as the full canvas did.
+local place = IM.place
 local function image(im, cx, cy, w, h, a)
     if a <= 0.003 then return end
     local x, y = cx - w * 0.5, cy - h * 0.5
+    x, y, w, h = place(im, x, y, w, h)
     if a >= 0.997 then
         d2d.image(im, x, y, w, h)
     elseif alpha_ok then
@@ -580,16 +601,17 @@ local PINK = (255 << 16) | (122 << 8) | 110
 -- frames they play like the white halo; with one image it expands and fades over the same 16 frames at 30 fps; with neither, the
 -- d2d.circle ring below is the fallback.
 local function pink_image(cx, cy, size, el, a)
-    local nf = #halo_pink_frames
+    local nf = halo_pink_n
     if nf > 0 then
         oneshot(halo_pink_frames, el, HALO_FPS, cx, cy, size * WIDE, a, nf)  -- radii are baked into the frames
         return true
     end
-    if not halo_pink_img then return false end
+    local im = single.halo_pink
+    if not im then return false end
     local p = el * HALO_FPS / HALO_FRAMES
     if p < 0 or p >= 1 then return true end
     local sz = size * WIDE * (0.6 + 0.5 * p)
-    image(halo_pink_img, cx, cy, sz, sz, a * (1 - p))
+    image(im, cx, cy, sz, sz, a * (1 - p))
     return true
 end
 local function pink_ring_inner(cx, cy, size, el, a)
@@ -688,7 +710,7 @@ local function streak(r, el)
     local u = (el - ST_T[i]) / (ST_T[i + 1] - ST_T[i])
     local sw_, sa = ST_W[i] + (ST_W[i + 1] - ST_W[i]) * u, ST_A[i] + (ST_A[i + 1] - ST_A[i]) * u
     local k = STREAK_OF[r]
-    local im = streak_img[k]
+    local im = streak_img[r]                 -- (0.2.2 step 2: one slot per rank, the same art as STREAK_OF[r])
     if not im then return end
     local P = LAY[r]
     local ww, wh = P.ww * P.ws * pxu, P.wh * P.ws * pxu

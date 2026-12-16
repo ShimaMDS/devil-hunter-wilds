@@ -1,8 +1,9 @@
 -- DMC5 boss bar for the monster: d2d drawing of the view made by boss_model.lua (docs\spec-b3-boss.md section 5).
--- M.init() loads every image once and counts the missing ones; M.draw(view, cfg) only draws (no tables, closures or strings
+-- M.init() registers the images with images.lua (loaded while wanted, 0.2.2); M.draw(view, cfg) only draws (no tables, closures or strings
 -- per draw). The tiling is glassbar.lua's (whole-pixel inner edges, integer widths), shared with the stamina bar of part 1.
 local model = require("DevilHunterWilds.bars_model")
 local G = require("DevilHunterWilds.glassbar")
+local IM = require("DevilHunterWilds.images")
 
 local M = {}
 local floor = math.floor
@@ -79,7 +80,8 @@ local COLOURS = { "boss", "boss_chunk", "mstam", "mtired" }
 local C_BOSS, C_CHUNK, C_STAM, C_TIRED = 1, 2, 3, 4
 
 local set = G.new_set()
-local body_img, edge_img, font
+local one = {}               -- one.body, one.edge: the single pieces (nil until the "boss" image set has loaded them)
+local font
 local ail_img = {}
 local name_w, name_for = 0.0, nil   -- the name's measured width, for the string and font it was measured with
 -- The name's font (settings boss_name_font; the user, 2026-12-13: "a more DMC-styled font"). Family names as Windows
@@ -106,30 +108,24 @@ local function measure_name(name)
     name_w = (ok and type(w) == "number") and w or #name * FONT_SIZE * 0.62
     return name_w
 end
-local loaded, missing = 0, 0
 M.draws = 0
 
-local function load_one(path)
-    local ok, im = pcall(d2d.Image.new, path)
-    if ok and im then loaded = loaded + 1; return im end
-    missing = missing + 1
-    return nil
-end
-
+-- Registers the "boss" image set (the bar, ailment icons, capture marks) with the image manager (images.lua, 0.2.2,
+-- 2026-12-16): loaded while the main script wants it (a fight with the monster bar on), freed after; until then every
+-- piece is nil and skipped (G.image; the capture mark falls back to its line).
 function M.init()
-    loaded, missing = 0, 0
-    if not (d2d and d2d.Image and d2d.Image.new) then return 0, 0 end
-    for c = 1, 4 do G.load_colour(set, c, DIR, COLOURS[c], load_one) end
-    body_img = load_one(DIR .. "boss_body_1024x128.png")
-    edge_img = load_one(DIR .. "boss_fill_edge.png")
-    for _, k in ipairs(AIL_KEYS) do ail_img[k] = load_one(AIL_DIR .. "ail_" .. k .. ".png") end
-    cap_img.dark = load_one(DIR .. CAP_STYLES.dark.img)
-    cap_img.light = load_one(DIR .. CAP_STYLES.light.img)
+    IM.set_slots("boss", function(add)
+        for c = 1, 4 do G.add_colour(set, c, DIR, COLOURS[c], add) end
+        add(one, "body", DIR .. "boss_body_1024x128.png")
+        add(one, "edge", DIR .. "boss_fill_edge.png")
+        for _, k in ipairs(AIL_KEYS) do add(ail_img, k, AIL_DIR .. "ail_" .. k .. ".png") end
+        add(cap_img, "dark", DIR .. CAP_STYLES.dark.img)
+        add(cap_img, "light", DIR .. CAP_STYLES.light.img)
+    end)
     font_key = nil   -- made at the first draw, from the setting
-    return loaded, missing
 end
 
-function M.counts() return loaded, missing end
+function M.counts() return IM.counts("boss") end
 
 local image = G.image
 local layer = G.layer
@@ -147,7 +143,7 @@ local function draw_impl(view, cfg)
     local by = G.rnd(cfg.boss_y / 100 * sh - bh * 0.5)
     local v = view.v
 
-    image(body_img, bx, by, bw, bh, a)
+    image(one.body, bx, by, bw, bh, a)
     if view.chunk_on then
         local j0 = floor(v * 64 + 1e-9)
         if M.CHUNK_FULL or view.chunk_s1 - j0 >= M.CHUNK_SLICES_MAX then
@@ -162,7 +158,7 @@ local function draw_impl(view, cfg)
     if view.edge_a > 0 then
         local ex = bx + (model.X0 + view.edge_v * (model.X1 - model.X0)) * bw
         local ew = bw * EDGE_FRAC
-        image(edge_img, ex - ew * 0.5, by, ew, bh, a * view.edge_a)
+        image(one.edge, ex - ew * 0.5, by, ew, bh, a * view.edge_a)
     end
 
     -- capture threshold: a notch across the health fill, once the monster is capturable (boss_game, M.capture_mark)
@@ -193,7 +189,7 @@ local function draw_impl(view, cfg)
         local sbx = G.rnd(fill_l - model.X0 * sbw)          -- its fill starts where the health fill starts
         -- the stamina fill's bottom just above the health fill's top (the pieces' transparent margins overlap)
         local sby = by + G.rnd(bh * (FILL_T - ST_GAP) - sbh * FILL_B)
-        image(body_img, sbx, sby, sbw, sbh, a)
+        image(one.body, sbx, sby, sbw, sbh, a)
         local c = view.st_mode == 2 and C_TIRED or C_STAM
         layer(set, c, view.st_p, view.st_s0, view.st_s1, view.st_ff, a * view.st_a, sbx, sby, sbw, sbh)
         name_y = sby + sbh * FILL_T - bh * NAME_GAP - FONT_SIZE * LINE_H

@@ -245,6 +245,7 @@ local function fake_enemy(addr, hp, mx)
         if m == "getCondition(app.EnemyDef.CONDITION)" and e.ailc and e.ailc[id] then return ail_obj(id) end
     end }
     local browser = { call = function(_, m)
+        if m == "get_IsCharacterValid" then return e.gone ~= true end
         if m == "get_IsCapture" then return e.captured == true elseif m == "get_IsDie" then return false
         elseif m == "get_IsEnableCapture" then return e.capturable == true end end }
     local em = { call = function(_, m)
@@ -253,10 +254,20 @@ local function fake_enemy(addr, hp, mx)
             elseif m == "get_LegendaryID" then return 0 end end,
         get_field = function(_, n) if n == "Conditions" then return conds end end }
     local ctx = { get_field = function(_, n) if n == "_Em" then return em end end }
-    local hm = { call = function(_, m) if m == "get_Health" then return e.hp elseif m == "get_MaxHealth" then return e.mx end end }
+    local hm = { call = function(_, m)
+        if e.gone then error("access violation: a destroyed monster's health manager was called") end
+        if m == "get_Health" then return e.hp elseif m == "get_MaxHealth" then return e.mx end end }
     e.get_address = function() return addr end
     e.get_field = function(_, n) if n == "_Context" then return ctx end end
-    e.call = function(_, m) if m == "get_HealthMgr" then return hm end end
+    -- 2026-12-16: its GameObject answers get_Valid (false once e.gone: an area load destroyed it)
+    local go = { call = function(_, m) if m == "get_Valid" then return e.gone ~= true end end }
+    e.call = function(_, m)
+        if m == "get_HealthMgr" then
+            if e.gone then error("access violation: a destroyed monster was called") end
+            return hm
+        end
+        if m == "get_GameObject" then return go end
+    end
     return e
 end
 
@@ -403,7 +414,9 @@ case("read: picks the monster, fills the input, extrapolates the tired timer, dr
     E2.call = real_get
     BG.reset(); BG.read(inp, 61.0); check(inp.ok, "reads again")
     local bad = fake_enemy(9, 1, 1)
-    bad.call = function() error("engine says no") end
+    -- (2026-12-16: a monster whose GameObject can't be read is now skipped quietly; keep it valid so the other calls fail)
+    local bad_go = { call = function(_, m) if m == "get_Valid" then return true end end }
+    bad.call = function(_, m) if m == "get_GameObject" then return bad_go end error("engine says no") end
     BG.src.lock = function() return bad, nil end
     BG.reset()
     for _ = 1, 59 do BG.read(inp, 62.0) end
@@ -530,6 +543,11 @@ d2d = {
     end,
 }
 local HB = require("DevilHunterWilds.hud_boss")
+-- 0.2.2: images load through images.lua. No index here (every path loads as itself); init() = a fresh registration with
+-- the set loaded now, as after a fight's preload.
+local IM = require("DevilHunterWilds.images")
+IM.set_index(nil)
+local function init() IM.reset(); HB.init(); IM.preload(); return HB.counts() end
 local cfg = { boss_x = 50, boss_y = 94, boss_w = 48, boss_h = 1.0, boss_name = true, boss_stamina = true }
 local function draw(view, c)
     N, texts = 0, 0
@@ -541,16 +559,16 @@ end
 local function count(pat) local n = 0 for i = 1, N do if last[i]:find(pat) then n = n + 1 end end return n end
 
 case("images: every name is loaded once; a missing file is counted and skipped", function()
-    local loaded, missing = HB.init()
+    local loaded, missing = init()
     eq(missing, 0, "missing")
     eq(loaded, 4 * (8 + 7 + 64) + 2 + 7 + 2, "4 colours x (8 + 7 + 64) + body + edge + 7 ailment icons + 2 capture marks")
     local real = d2d.Image.new
     d2d.Image.new = function() return nil end
-    local l2, m2 = HB.init()
+    local l2, m2 = init()
     eq(l2, 0, "none loaded"); eq(m2, 4 * 79 + 2 + 7 + 2, "all missing")
     local st = new_state(); eq(draw(st.view), 0, "nothing drawn without images, no error")
     d2d.Image.new = real
-    HB.init()
+    init()
 end)
 
 case("draw counts: full, a hit, a big chunk, tired, and the worst case within the budget of 40", function()
@@ -771,6 +789,20 @@ case("capture mark: a glass-shard image at the threshold, only while capturable 
     draw(st.view, cfg); eq(marks("capture_mark_light"), 1, "bright (old): light")
     cfg.boss_capture_style = "nonsense"
     draw(st.view, cfg); eq(marks("capture_mark_light"), 1, "unknown style: light")
+end)
+
+case("an area load destroys the selected monster: never called again, the selection drops quietly (2026-12-16)", function()
+    local inp = BG.new_input and BG.new_input() or {}
+    local E = fake_enemy(21, 100, 100)
+    BG.src.lock = function() return E, nil end
+    BG.retry(); BG.reset()
+    check(BG.read(inp, 100.0), "selected and read")
+    E.gone = true                 -- its GameObject is invalid now; any call into its components would fault
+    local nlogs = #errors_logged
+    for i = 1, 30 do BG.read(inp, 100.0 + i / 60) end   -- the stub health manager errors if it is called
+    check(not BG.failed, "no failures counted"); eq(#errors_logged, nlogs, "nothing logged")
+    BG.src.lock = function() return nil end
+    BG.reset()
 end)
 
 print(("boss_test: %d cases ok"):format(cases))

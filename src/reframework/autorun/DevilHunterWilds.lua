@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "0.2.1"
+local VERSION = "0.2.2"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -27,6 +27,13 @@ local hud
 do
     local ok, m = pcall(require, "DevilHunterWilds.hud")
     if ok then hud = m else elog("hud.lua did not load (no HUD): " .. tostring(m)) end
+end
+-- 0.2.2 (2026-12-16): the image manager. The HUD modules register their images as sets; image_wants (below) says each
+-- frame which sets are wanted, and the d2d callback loads / frees them (images.lua).
+local IM
+do
+    local ok, m = pcall(require, "DevilHunterWilds.images")
+    if ok then IM = m else elog("images.lua did not load (no HUD images): " .. tostring(m)) end
 end
 
 local music, MP   -- B4 music player (music.lua); a missing or broken module disables only the music
@@ -232,9 +239,11 @@ local function on_cart()
     charge_hold.on = false
     if dts and dts.on then DT.stop(dts, "cart") end   -- the gauge is kept (the core's cart keeps the meters)
     if MP then music.end_battle(MP) end   -- the music fades out (1.5 s) even when the style rules are off
-    -- 2026-12-16 (0.2.1): forget the reported battle state so a fight that is still on re-engages on the next frame (the rest
-    -- of the fight after a cart was silent: game.lua's battle_signal saw "no change")
-    if game.bgm then game.bgm.reported = nil end
+    -- 2026-12-16 (after 0.2.1): remember the cart; music_frame re-engages only once the hunter is back on their feet and
+    -- Wilds still reports the fight (CART_REENGAGE_S). 0.2.1 forgot the battle state at once, so the music restarted from
+    -- its intro during the cart animation, and Wilds' own END (0.24 s after the cart, the user's log 11:40) then played
+    -- the outro over it.
+    if game.bgm then game.bgm.cart_t = game.t end
     if not S.v.enabled or not R.core then return end
     R.core.cart(R.s)
     score.reset(sc)
@@ -245,7 +254,14 @@ local phase_of, phase_n = {}, 0   -- Silver Bullet: monster id -> fight phase (0
 -- user, 2026-12-13). Cleared at quest edges with phase_of.
 local fight_phase = 0
 
-local function on_quest_edge()
+local function on_quest_edge(kind)
+    -- 2026-12-16: a quest that STARTS while a fight is already on (a field hunt becomes a quest mid-fight) leaves the fight
+    -- alone. Before, this silenced the music for the rest of the fight (Wilds' battle never ended, so nothing re-engaged
+    -- it: the user, Tempered Hirabami, 11:35) and reset the style rank and Devil Trigger mid-fight.
+    local fighting = kind == "start" and game.bgm ~= nil and game.bgm.battle == true
+    ilog("quest " .. tostring(kind) .. (fighting and " during a fight: music, rank and Devil Trigger kept" or ""))
+    if fighting then return end
+    if game.bgm then game.bgm.cart_t = nil end   -- a pending after-cart re-engage belongs to the old quest
     charge_hold.on = false
     phase_of, phase_n, fight_phase = {}, 0, 0
     -- 2026-12-16 (0.2.1): the monster bar's state (cache, selection, last hit) does not carry over between quests
@@ -268,7 +284,8 @@ local function on_offset(state)
     score.bonus_event(sc, "offset", game.t)
 end
 
-game.init({ hit = on_hit, action = on_action, cart = on_cart, quest_start = on_quest_edge, quest_end = on_quest_edge,
+game.init({ hit = on_hit, action = on_action, cart = on_cart,
+    quest_start = function() on_quest_edge("start") end, quest_end = function() on_quest_edge("end") end,
     counter = on_counter, offset = on_offset })
 rebuild()
 ilog("Devil Hunter - Wilds " .. VERSION .. " loaded; rules " .. tostring(R.rules) .. "; hooks " .. tostring(game.hooks_ok))
@@ -383,6 +400,7 @@ local function output_gain()
 end
 
 local MUSIC_RUSH_HP = 0.30   -- Silver Bullet's final rush below this share of the monster's health
+local CART_REENGAGE_S = 3.0  -- after a cart, the music may come back only this long after it, with the hunter alive again
 -- The selected monster's input, filled by boss_frame (monster bar section below) and read here for the music phase. It
 -- must be declared before music_frame: declared below it (until 2026-12-13), music_frame read an undefined global and
 -- raised every frame while the music was on ("music failed: attempt to index a nil value (global 'kinp')").
@@ -401,6 +419,14 @@ local function music_frame(t, v, enabled)
     end
     local testing = enabled and MP.test ~= nil
     local on = enabled and v.music_on
+    -- After a cart: once the hunter is alive again (and CART_REENGAGE_S have passed), a fight Wilds still reports gets
+    -- its music back (battle_signal re-engages when `reported` is cleared); if Wilds ended the fight, nothing happens and
+    -- the next START engages as usual. Checked before the music-off return so the mark never goes stale.
+    local bg = game.bgm
+    if bg and bg.cart_t and game.alive and (game.t or 0) - bg.cart_t >= CART_REENGAGE_S then
+        if on and bg.battle and MP.state == "off" and MP.want == "off" then bg.reported = nil end
+        bg.cart_t = nil
+    end
     game.battle_music_silence(on and music.can_play(MP))
     if not on and not testing then
         if music.busy(MP) then
@@ -820,6 +846,118 @@ local function dt_frame(t, dt, active)
     dtv.visible = v.hud_show and game.hunter ~= nil and dt_game_shows(t, v)
 end
 
+-- ------------------------------------------------------------------ image sets (0.2.2, docs\spec-0.2.2-vram.md)
+-- Which HUD image sets are wanted this frame. images.lua loads wanted sets in the d2d callback (a few images per draw)
+-- and frees a set FREE_AFTER_S (30 s) after it stops being wanted. Measured 2026-12-16: every image loaded at startup
+-- held ~1.9 GB of VRAM, which ran 8 GB cards out in the busy Grand Hub; now the hub keeps only what it shows (the bars,
+-- the DT gauge). "fight" = a quest, Wilds' battle music, a rank on screen, or a monster selected by the monster bar;
+-- the HUD, bars and monster bar tests want what they draw.
+-- Step 2 (2026-12-16, measured: a fight still held all 7 ranks, ~830 images, and rank D showed ~5 s late because sets
+-- loaded in registration order at about one 512 px image a frame): one set per rank. Wanted: the current rank r (D while
+-- there is no rank, ready for the first hits), r + 1 (a climb), r - 1 (a decay drop) and where a paying hit lands (two
+-- ranks down, S and above land on B: dmc5rank.lua react, tune pen_ranks / pen_cap_rank: that letter shows at once); the
+-- current rank's dissolve while its caution countdown runs; the next rank's landing art. Urgent (loaded first, with
+-- IM.URGENT_MS a draw) = what the HUD needs now: the current rank, its dissolve, bars, DT gauge, monster bar.
+-- Priorities (lower loads first): bars 1, DT gauge 2, monster bar 3, ranks 4 (the current one is urgent, so it loads
+-- before its neighbours), dissolve 6, style_fx 7, landing art 8, DT effects 9, the rest 10.
+-- Step 3 (2026-12-16, measured: from 2 bars all the DT effect art loaded, ~1,230 images, and ranks left behind after a
+-- climb to SSS and a drop stayed for their 30 s; worst moment 5.96 GB): the DT outline and lightning per bar count, and
+-- the per-rank and per-bar-count sets freed 10 s (IM.FREE_SHORT_S) after they stop being wanted.
+local SET_R, SET_DIS, SET_RANKUP = {}, {}, {}      -- the names hud_dmc5.lua registers (built once: no strings per frame)
+for r = 1, 7 do SET_R[r], SET_DIS[r], SET_RANKUP[r] = "style_r" .. r, "style_dis_r" .. r, "style_rankup_r" .. r end
+local DT_POS = (HDT and HDT.SET_POSSIBLE) or {}    -- (step 3) [3..10] / [1..10]: the names hud_dt.lua registers
+local DT_LT = (HDT and HDT.SET_LIGHTNING) or {}
+local IMAGE_SETS = { "style_fx", "style_halo_pink", "bars", "bars_glass", "boss", "dt_gauge", "dt_ready_break" }
+for r = 1, 7 do
+    IMAGE_SETS[#IMAGE_SETS + 1] = SET_R[r]
+    IMAGE_SETS[#IMAGE_SETS + 1] = SET_DIS[r]
+    IMAGE_SETS[#IMAGE_SETS + 1] = SET_RANKUP[r]
+end
+for n = 3, 10 do if DT_POS[n] then IMAGE_SETS[#IMAGE_SETS + 1] = DT_POS[n] end end
+for b = 1, 10 do if DT_LT[b] then IMAGE_SETS[#IMAGE_SETS + 1] = DT_LT[b] end end
+local function image_wants(v, on)
+    if not IM then return end
+    local W = IM.want
+    if not on then
+        for i = 1, #IMAGE_SETS do W(IMAGE_SETS[i], false) end
+        return
+    end
+    local bg = game.bgm
+    local fight = game.in_quest or (bg ~= nil and bg.battle == true) or (cur_view ~= nil and (cur_view.rank or 0) > 0)
+        or kinp.ok or (v.hud_test and true or false)
+    local style = v.hud_show and fight
+    -- the rank the HUD shows: the HUD test's forced rank, else the core's
+    local test = type(v.hud_test) == "number"
+    local rk = test and v.hud_test or (cur_view ~= nil and cur_view.rank) or 0
+    local r = rk < 1 and 1 or (rk > 7 and 7 or rk)
+    local hit_to = 0                                 -- where a paying hit at rank r lands (0: none / not known)
+    local tn = R.s and R.s.tune
+    if rk >= 1 and tn and type(tn.pen_ranks) == "number" then
+        hit_to = rk - tn.pen_ranks
+        local cap = tn.pen_cap_rank
+        if rk >= 5 and type(cap) == "number" and hit_to > cap then hit_to = cap end
+    end
+    local caution = style and not test and rk >= 1 and cur_view ~= nil and cur_view.caution_left ~= nil
+    local fx = style and v.hud_effects
+    local short = IM.FREE_SHORT_S                    -- (step 3) per-rank / per-bar-count sets: freed 10 s after use
+    for i = 1, 7 do
+        local now_r = style and i == r
+        W(SET_R[i], now_r or (style and (i == r + 1 or i == r - 1 or i == hit_to)), now_r, 4, short)
+        W(SET_DIS[i], caution and i == r, true, 6, short)
+        W(SET_RANKUP[i], fx and i == r + 1, false, 8, short)
+    end
+    W("style_fx", fx, false, 7)
+    W("style_halo_pink", fx and v.hud_caution_halo, false, 10)      -- drawn among the effects
+    -- the bars: while Wilds' own bars would show (their game_shows), or ours still show / fade
+    local bars = v.bars_on and ((binp.ok and binp.game_shows ~= false) or S.test.bars or (bst ~= nil and bst.view.visible))
+    if not bars and v.party_bars_on then
+        for i = 1, PARTY_ROWS do
+            local p = pin[i]
+            if (p.ok and p.shown) or (pst[i] ~= nil and pst[i].view.visible) then bars = true break end
+        end
+    end
+    W("bars", bars, true, 1)
+    W("bars_glass", bars and v.bars_glass, false, 10)
+    W("boss", v.boss_on and (fight or S.test.boss or (kst ~= nil and kst.view.visible)), true, 3)
+    -- the DT gauge while it shows; its effects from 2 bars on (preloaded before the 3-bar point) or while DT runs
+    local dtg = v.dt_on and dtv.visible
+    local g = dtv.gauge or 0
+    local two = dtg and g >= 20
+    W("dt_gauge", dtg, true, 2)
+    W("dt_ready_break", two, false, 9)
+    -- (step 3) per bar count, the count hud_dt draws (HDT.possible_n / lightning_n). DT off, from 2 bars: the outline of
+    -- the current count (urgent once drawn, from 3) and the next one (the gauge only fills while DT is off), and the strip a
+    -- trigger would show: a trigger pays DT.COST (1.5 bars) first, so it is lightning_n(gauge - COST) at the trigger point
+    -- (e.g. 3.0 bars -> 2, 3.7 -> 3), not the outline's count. DT on: the strip drawn now (urgent) and the next one down
+    -- (DT drains it; a hit that lifts the gauge again finds the strip above still held for its 10 s).
+    local dton = dtg and dtv.on
+    local pn, ln, lt = -1, 0, 0                      -- outline drawn (or next) / strip drawn now / strip at a trigger
+    if HDT and dtg then
+        if dton then
+            ln = HDT.lightning_n(g)
+        elseif two then
+            pn = HDT.possible_n(g)
+            local need, cost = DT and DT.NEED or 30.0, DT and DT.COST or 15.0
+            lt = HDT.lightning_n((g > need and g or need) - cost)
+        end
+    end
+    -- (2026-12-16, the user saw the DT art pop in 0.2-0.5 s late in a field fight: a 114-image outline takes ~15-30
+    -- draws at the 3 ms budget, behind rank sets reloading at priority 4-8) the outline 2 ahead is preloaded too, the
+    -- next outline loads at priority 5 (right after the ranks), and the trigger's strip is urgent once DT can trigger.
+    local ready = two and g >= (DT and DT.NEED or 30.0)
+    for n = 3, 10 do
+        if DT_POS[n] then
+            W(DT_POS[n], n == pn or n == pn + 1 or n == pn + 2, n == pn, (n == pn + 2) and 9 or 5, short)
+        end
+    end
+    for b = 1, 10 do
+        if DT_LT[b] then
+            W(DT_LT[b], (ln > 0 and (b == ln or b == ln - 1)) or b == lt, b == ln or (ready and b == lt),
+              (b == ln or b == lt) and 5 or 9, IM.FREE_STRIP_S)
+        end
+    end
+end
+
 -- ------------------------------------------------------------------ frame
 
 local function frame()
@@ -848,6 +986,7 @@ local function frame()
         if T.active then turbo.update(T, game.hunter, false, 1.0) end   -- after the Devil Trigger end: speed back in the same frame
         local okm, errm = pcall(music_frame, t, v, false)
         if not okm then game.warn_once("music", "music failed: " .. tostring(errm)) end
+        image_wants(v, false)   -- nothing drawn: every image set is freed after its grace
         return
     end
     announcer.configure(ann, v.announcer, v.volume, v.drop_lines)
@@ -952,6 +1091,8 @@ local function frame()
     end
     local okm, errm = pcall(music_frame, t, v, true)
     if not okm then game.warn_once("music", "music failed: " .. tostring(errm)) end
+    local oki, erri = pcall(image_wants, v, true)
+    if not oki then game.warn_once("image_wants", "image sets failed: " .. tostring(erri)) end
 end
 re.on_frame(function()
     local ok, err = pcall(frame)
@@ -979,6 +1120,9 @@ end)
 
 if d2d and hud then
     d2d.register(function()
+        -- the init callback runs at start and again after a d2d device reset: the old images belong to the old device
+        -- (0.2.2: the module inits below only register their image sets; images.lua loads them in the draw callback)
+        if IM then pcall(IM.reset) end
         if hud.init then
             local ok, err = pcall(hud.init)
             if not ok then elog("hud init failed: " .. tostring(err)); hud = nil end
@@ -1005,7 +1149,15 @@ if d2d and hud then
             end
         end
     end, function()
-        if HB and bst and bst.view.visible and S.v.bars_glass then   -- first: Vergil's glass is behind everything (as in DMC5)
+        -- 0.2.2: the only place images are created (and freed): d2d's draw thread, never re.on_frame (d2d isn't thread-safe)
+        if IM then
+            local ok, err = pcall(IM.step, game.now())
+            if not ok then game.warn_once("images", "image loading failed: " .. tostring(err)) end
+        end
+        -- 0.2.2: while the bar images are still loading (about a second after they are first wanted), ours neither draw
+        -- nor count as drawn, so the watchdog keeps Wilds' own bars on screen instead of half-drawn ones
+        local bars_ready = HB ~= nil and (HB.ready == nil or HB.ready())
+        if HB and bst and bst.view.visible and S.v.bars_glass and bars_ready then   -- first: Vergil's glass is behind everything (as in DMC5)
             local ok, err = pcall(HB.draw_glass, bst.view, S.v)
             if not ok then game.warn_once("glass_draw", "glass draw failed: " .. tostring(err)) end
         end
@@ -1019,9 +1171,11 @@ if d2d and hud then
         end
         if HB and bst then
             if bst.view.visible then
-                local ok, err = pcall(HB.draw, bst.view, S.v)
-                if ok then R.bars_drawn = R.bars_drawn + 1
-                else game.warn_once("bars_draw", "bars draw failed: " .. tostring(err)) end
+                if bars_ready then
+                    local ok, err = pcall(HB.draw, bst.view, S.v)
+                    if ok then R.bars_drawn = R.bars_drawn + 1
+                    else game.warn_once("bars_draw", "bars draw failed: " .. tostring(err)) end
+                end
             else
                 R.bars_drawn = R.bars_drawn + 1      -- nothing to draw is still a working draw path
             end
@@ -1029,7 +1183,9 @@ if d2d and hud then
         if HB and pst[1] then
             local any = false
             for i = 1, PARTY_ROWS do if pst[i].view.visible then any = true end end
-            if any then
+            if any and not bars_ready then
+                -- (0.2.2) images still loading: neither drawn nor counted, Wilds' gauges stay
+            elseif any then
                 local ok, err = pcall(HB.draw_party, pst, pin, PARTY_ROWS, S.v)
                 if ok then R.party_drawn = R.party_drawn + 1
                 else game.warn_once("party_draw", "party bars draw failed: " .. tostring(err)) end

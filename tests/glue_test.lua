@@ -885,6 +885,13 @@ local FHD = { draws = 0, inits = 0 }
 function FHD.init() FHD.inits = FHD.inits + 1; return 70, 0 end
 function FHD.counts() return 70, 0 end
 function FHD.draw(view) FHD.draws = FHD.draws + 1; FHD.view = view end
+-- (0.2.2 step 3) the real module's per-bar-count set names and its rule for which count is drawn (pure; its init and
+-- draw are not used here)
+do
+    local RHD = dofile("src/reframework/autorun/DevilHunterWilds/hud_dt.lua")
+    FHD.SET_POSSIBLE, FHD.SET_LIGHTNING, FHD.SETS = RHD.SET_POSSIBLE, RHD.SET_LIGHTNING, RHD.SETS
+    FHD.possible_n, FHD.lightning_n = RHD.possible_n, RHD.lightning_n
+end
 package.loaded["DevilHunterWilds.hud_dt"] = FHD
 -- fake party gauges (the real ones have party_test.lua): row 1 is a support hunter with key FPG.key, rows 2-4 are empty
 local FPG = { hidden = false, failed = false, rows = 0, hides = 0, restores = 0, key = 5001, hp = 80.0 }
@@ -1142,6 +1149,16 @@ case("main: cart resets the rank; quest start and end reset it too", function()
     check(R.core.view(R.s).rank >= 2, "kept through the quest")
     endshow = true; step(16)
     eq(R.core.view(R.s).rank, 0, "quest end screen resets")
+    playing, endshow = false, false; step(16)
+    -- 2026-12-16: a quest that starts while a fight is on (a field hunt becoming a quest) leaves the fight alone
+    while R.core.view(R.s).rank < 2 do new_move_hit(80) end
+    local battle0 = game.bgm.battle
+    game.bgm.battle = true
+    playing = true; step(16)
+    check(R.core.view(R.s).rank >= 2, "quest start during a fight: rank kept (and the music not silenced)")
+    game.bgm.battle = battle0
+    endshow = true; step(16)
+    eq(R.core.view(R.s).rank, 0, "its quest end still resets")
     playing, endshow = false, false; step(16)
 end)
 
@@ -1623,11 +1640,16 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     check(R.dt.on, "no press while the REFramework menu is open")
     -- cart ends it and keeps the gauge
     local mp = R.s.mp
-    game.bgm.reported = "combat"   -- 0.2.1: a cart forgets the reported battle state so a fight still on re-engages
+    -- after 0.2.1: a cart doesn't re-engage the music at once (it restarted from the intro during the cart animation);
+    -- it remembers the cart, and the music may come back once the hunter is alive again and CART_REENGAGE_S have passed
+    game.bgm.reported = "combat"
     act(9, 1, "app.PlayerCommonAction.cDieFront"); step(2)
     check(not R.dt.on, "cart ends DT"); eq(R.dt.last_end, "cart", "cause cart")
-    eq(game.bgm.reported, nil, "cart: the reported battle state is cleared (0.2.1)")
+    eq(game.bgm.reported, "combat", "cart: no re-engage during the cart")
+    check(game.bgm.cart_t ~= nil, "cart: remembered for the re-engage check")
     check(R.s.mp > 0, "the gauge is kept through a cart"); act(3, 9, "app.Wp03Action.cSlash1"); step(2)
+    step(240)   -- alive again and past CART_REENGAGE_S (music off here: nothing to re-engage)
+    eq(game.bgm.cart_t, nil, "the cart check is done once the hunter is back")
     -- the cooldown, then on again; quest edge ends it silently
     step(70)
     R.s.mp = 80.0; key_down = true; step(1); key_down = false; check(R.dt.on, "on again after the cooldown")
@@ -1692,6 +1714,238 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     eq(S.v.dt_key, 0x41, "captured key stored")
     reframework = nil
     S.v.dt_key = 0
+    step(2)
+end)
+
+-- the HUD modules are fakes here: stand-in sets (one image each) so the wants can be read and the loads / frees watched
+-- (the real modules have images_test.lua)
+local IMG_SETS = { "style_fx", "style_halo_pink", "bars", "bars_glass", "boss", "dt_gauge", "dt_ready_break" }
+for r = 1, 7 do
+    IMG_SETS[#IMG_SETS + 1] = "style_r" .. r
+    IMG_SETS[#IMG_SETS + 1] = "style_dis_r" .. r
+    IMG_SETS[#IMG_SETS + 1] = "style_rankup_r" .. r
+end
+-- (step 3) the DT outline and lightning per bar count
+local function dt_pos(n) return ("dt_possible_n%02d"):format(n) end
+local function dt_lt(b) return ("dt_lightning_n%02d"):format(b) end
+for n = 3, 10 do IMG_SETS[#IMG_SETS + 1] = dt_pos(n) end
+for b = 1, 10 do IMG_SETS[#IMG_SETS + 1] = dt_lt(b) end
+-- which outline (3..10) / strip (1..10) sets are wanted, as a list ("3,4" / "") (step 3)
+local function wanted_counts(IM, name, lo)
+    local s = {}
+    for n = lo, 10 do if IM.wanted(name(n)) then s[#s + 1] = tostring(n) end end
+    return table.concat(s, ",")
+end
+local function stand_in_sets(IM)
+    for _, n in ipairs(IMG_SETS) do
+        if not IM.get(n) then IM.set(n, function() return { n .. "/1.png" } end, function() end) end
+    end
+end
+-- which of style_r1..7 / style_dis_r1..7 / style_rankup_r1..7 are wanted, as a string of ranks ("234")
+local function wanted_ranks(IM, prefix)
+    local s = ""
+    for r = 1, 7 do if IM.wanted(prefix .. r) then s = s .. r end end
+    return s
+end
+
+case("image sets (0.2.2): the hub wants no rank-HUD art, a quest or a fight does; settings and the mod off want nothing", function()
+    local IM = require("DevilHunterWilds.images")
+    stand_in_sets(IM)
+    local S = R.settings
+    local q0, b0 = game.in_quest, game.bgm.battle
+    R.rules = nil                                   -- a fresh core: no rank left over from the cases above
+    game.in_quest, game.bgm.battle = false, false
+    step(3)
+    eq(wanted_ranks(IM, "style_r"), "", "hub: no rank letters")
+    eq(IM.wanted("style_fx"), false, "hub: no rank effects")
+    eq(IM.wanted("boss"), false, "hub: no monster bar")
+    eq(IM.wanted("bars"), false, "bars off (this file's setting): no bar art")
+    game.in_quest = true; step(2)
+    eq(wanted_ranks(IM, "style_r"), "12", "quest: D (and C) are wanted (loaded before the first rank)")
+    eq(IM.wanted("style_fx"), true, "quest: the effects too")
+    eq(IM.wanted("style_halo_pink"), false, "the caution halo is off by default: its art isn't wanted")
+    S.v.hud_caution_halo = true; step(1)
+    eq(IM.wanted("style_halo_pink"), true, "caution halo on: wanted"); S.v.hud_caution_halo = false
+    S.v.hud_effects = false; step(1)
+    eq(IM.wanted("style_fx"), false, "effects off: not wanted"); S.v.hud_effects = true
+    S.v.hud_show = false; step(1)
+    eq(wanted_ranks(IM, "style_r"), "", "the rank hidden: not wanted"); S.v.hud_show = true
+    game.in_quest, game.bgm.battle = false, true; step(1)
+    eq(wanted_ranks(IM, "style_r"), "12", "a fight outside a quest (Wilds' battle music) wants them too")
+    game.bgm.battle = false; step(1)
+    eq(wanted_ranks(IM, "style_r"), "", "back to the hub")
+    S.v.bars_on = true; step(3)
+    eq(IM.wanted("bars"), true, "bars on and Wilds would show its bars: the bar art stays, hub or not")
+    S.v.bars_glass = true; step(1)
+    eq(IM.wanted("bars_glass"), true, "the glass with its setting"); S.v.bars_glass = false
+    S.v.bars_on = false
+    -- the DT gauge: its art while it shows, the effects from 2 bars on
+    step(1)
+    check(R.dt_view.visible, "the DT gauge shows (hub or not)")
+    eq(IM.wanted("dt_gauge"), true, "so its art is wanted")
+    R.s.mp = 25.0; step(1)
+    check(IM.wanted(dt_pos(3)) and IM.wanted("dt_ready_break") and IM.wanted(dt_lt(2)), "2.5 bars: the effects preload")
+    R.s.mp = 5.0; step(1)
+    check(wanted_counts(IM, dt_pos, 3) == "" and wanted_counts(IM, dt_lt, 1) == "", "half a bar: not wanted")
+    S.v.dt_on = false; step(1)
+    eq(IM.wanted("dt_gauge"), false, "Devil Trigger off: no gauge art"); S.v.dt_on = true
+    game.in_quest = true
+    S.v.enabled = false; step(2)
+    for _, n in ipairs(IMG_SETS) do
+        eq(IM.wanted(n), false, "mod off: " .. n .. " not wanted")
+    end
+    S.v.enabled = true
+    game.in_quest, game.bgm.battle = q0, b0
+    step(2)
+end)
+
+-- the rank the core shows, held still: a frozen gauge (guard) so nothing drains, decays or counts down
+local function hold_rank(r, fill)
+    local s = R.s
+    s.rank, s.gauge, s.guard_left, s.caution_on, s.caution_t = r, (fill or 0.5) * 1000, 1e6, false, 0.0
+end
+
+case("image sets (0.2.2 step 2): per rank: the current rank (urgent), r - 1, r + 1, a hit's landing rank; caution -> its dissolve; the next rank's landing art", function()
+    local IM = require("DevilHunterWilds.images")
+    stand_in_sets(IM)
+    local S = R.settings
+    local q0 = game.in_quest
+    R.rules = nil; step(1)                          -- a fresh core
+    game.in_quest = true
+    hold_rank(0); step(1)
+    eq(wanted_ranks(IM, "style_r"), "12", "rank 0: D for the first hits, and C")
+    check(IM.urgent("style_r1") and not IM.urgent("style_r2"), "D is urgent, C is not")
+    eq(wanted_ranks(IM, "style_dis_r"), "", "no caution: no dissolve")
+    eq(wanted_ranks(IM, "style_rankup_r"), "2", "the next rank's landing art (C has none on disk: its chain just ends)")
+    hold_rank(1); step(1)
+    eq(wanted_ranks(IM, "style_r"), "12", "D: D and C (a hit at D lands on nothing)")
+    hold_rank(2); step(1)
+    eq(wanted_ranks(IM, "style_r"), "123", "C: B, C, D")
+    hold_rank(3); step(1)
+    eq(wanted_ranks(IM, "style_r"), "1234", "B: A, B, C and D (a hit takes two ranks)")
+    check(IM.urgent("style_r3") and not IM.urgent("style_r1") and not IM.urgent("style_r4"), "only the current rank is urgent")
+    eq(wanted_ranks(IM, "style_rankup_r"), "4", "B: A's landing art preloads")
+    hold_rank(4); step(1)
+    eq(wanted_ranks(IM, "style_r"), "2345", "A: S, A, B, C")
+    hold_rank(5); step(1)
+    eq(wanted_ranks(IM, "style_r"), "3456", "S: SS, S, A, and B (a hit at S lands on B)")
+    hold_rank(6); step(1)
+    eq(wanted_ranks(IM, "style_r"), "3567", "SS: SSS, SS, S, and B (the hit cap), not A")
+    eq(wanted_ranks(IM, "style_rankup_r"), "7", "SS: SSS's landing art")
+    hold_rank(7); step(1)
+    eq(wanted_ranks(IM, "style_r"), "367", "SSS: SSS, SS, B")
+    eq(wanted_ranks(IM, "style_rankup_r"), "", "SSS: nothing above")
+    -- caution: an empty gauge at S starts the countdown; the current rank's dissolve is wanted, urgent
+    R.s.rank, R.s.gauge, R.s.guard_left = 5, 0.0, 0.0; step(1)
+    check(R.s.caution_on, "(the countdown runs)")
+    eq(wanted_ranks(IM, "style_dis_r"), "5", "caution at S: S's dissolve")
+    check(IM.urgent("style_dis_r5"), "the dissolve is urgent")
+    hold_rank(5); step(1)
+    eq(wanted_ranks(IM, "style_dis_r"), "", "the gauge refilled: no dissolve wanted (the loaded one stays for its grace)")
+    -- effects off: no landing art (and no style_fx)
+    S.v.hud_effects = false; step(1)
+    eq(wanted_ranks(IM, "style_rankup_r"), "", "effects off: no landing art")
+    eq(IM.wanted("style_fx"), false, "effects off: no style_fx")
+    S.v.hud_effects = true
+    -- the HUD test's forced rank decides (in the hub too)
+    hold_rank(0); game.in_quest = false
+    S.test.mode, S.test.rank = 1, 6; step(1)
+    eq(wanted_ranks(IM, "style_r"), "3567", "HUD test at SS: the sets around SS")
+    check(IM.urgent("style_r6"), "the forced rank is urgent")
+    S.test.mode = 0; step(1)
+    eq(wanted_ranks(IM, "style_r"), "", "test off in the hub: nothing")
+    -- priorities: bars, DT gauge, monster bar, ranks, dissolve, effects, landing art, DT effects, the rest
+    eq(IM.prio("bars"), 1, "bars 1"); eq(IM.prio("dt_gauge"), 2, "DT gauge 2"); eq(IM.prio("boss"), 3, "monster bar 3")
+    eq(IM.prio("style_r1"), 4, "ranks 4"); eq(IM.prio("style_dis_r1"), 6, "dissolve 6"); eq(IM.prio("style_fx"), 7, "fx 7")
+    eq(IM.prio("style_rankup_r4"), 8, "landing art 8"); eq(IM.prio(dt_lt(2)), 9, "DT effects 9")
+    eq(IM.prio("bars_glass"), 10, "the rest 10")
+    game.in_quest = q0
+    step(2)
+end)
+
+case("image sets (0.2.2 step 2): a fight's sets load in the d2d draw and are freed back in the hub after the grace", function()
+    local IM = require("DevilHunterWilds.images")
+    stand_in_sets(IM)
+    local q0 = game.in_quest
+    local made = 0
+    d2d.Image = { new = function(p) made = made + 1; return { path = p } end }   -- (this stub engine had no image API)
+    game.in_quest = true
+    hold_rank(4); step(2)
+    check(IM.ready("style_r4") and IM.ready("style_r3") and IM.ready("style_r5") and IM.ready("style_r2"), "A's sets loaded")
+    check(not IM.ready("style_r7") and not IM.ready("style_r1"), "SSS and D not loaded")
+    check(made > 0, "(created in the draw)")
+    hold_rank(0); game.in_quest = false; step(2)
+    check(IM.ready("style_r4"), "back in the hub: still held during the grace")
+    step(math.ceil(IM.FREE_AFTER_S * 60) + 2)
+    for r = 1, 7 do check(not IM.ready("style_r" .. r), "freed after the grace: style_r" .. r) end
+    check(not IM.ready("style_fx") and not IM.ready("boss"), "the effects and the monster bar too")
+    d2d.Image = nil
+    game.in_quest = q0
+    step(2)
+end)
+
+-- 0.2.2 step 3 (2026-12-16)
+case("image sets (0.2.2 step 3): the DT outline and strip per bar count (now, next, the trigger's strip); 10 s grace for per-rank / per-bar sets", function()
+    local IM = require("DevilHunterWilds.images")
+    stand_in_sets(IM)
+    local S = R.settings
+    local q0 = game.in_quest
+    S.v.dt_on, S.v.hud_show = true, true
+    R.dt.on = false
+    local function at(mp) R.s.mp = mp; step(1) end
+    at(15.0)
+    check(R.dt_view.visible, "(the gauge shows)")
+    eq(wanted_counts(IM, dt_pos, 3), "", "1.5 bars: no outline"); eq(wanted_counts(IM, dt_lt, 1), "", "no strip")
+    at(25.0)
+    eq(wanted_counts(IM, dt_pos, 3), "3,4", "2.5 bars: outlines 3 and 4 preload (2 ahead since the pop-in report)")
+    check(not IM.urgent(dt_pos(3)), "not drawn yet: not urgent")
+    check(not IM.urgent(dt_lt(2)), "DT cannot trigger yet: its strip is not urgent")
+    eq(wanted_counts(IM, dt_lt, 1), "2", "a trigger at 3 bars pays 1.5: the 2-bar strip")
+    at(30.0)
+    eq(wanted_counts(IM, dt_pos, 3), "3,4,5", "3 bars: outline 3 (drawn), 4 and 5 (the gauge only fills while off)")
+    eq(IM.prio(dt_pos(4)), 5, "the next outline loads right after the ranks"); eq(IM.prio(dt_pos(5)), 9, "two ahead: 9")
+    check(IM.urgent(dt_lt(2)), "DT can trigger: its strip is urgent")
+    check(IM.urgent(dt_pos(3)) and not IM.urgent(dt_pos(4)), "the drawn one is urgent")
+    eq(wanted_counts(IM, dt_lt, 1), "2", "trigger now: 1.5 bars left, the 2-bar strip")
+    at(37.0); eq(wanted_counts(IM, dt_lt, 1), "3", "3.7 bars: a trigger leaves 2.2: the 3-bar strip")
+    at(64.0)
+    eq(wanted_counts(IM, dt_pos, 3), "6,7,8", "6.4 bars: outlines 6, 7 and 8"); eq(wanted_counts(IM, dt_lt, 1), "5", "strip 5 (4.9 left)")
+    at(100.0)
+    eq(wanted_counts(IM, dt_pos, 3), "10", "full: outline 10 only"); eq(wanted_counts(IM, dt_lt, 1), "9", "strip 9 (8.5 left)")
+    -- DT on: the strip drawn now (urgent) and the next one down; no outline
+    R.dt.on = true
+    at(64.0)
+    eq(wanted_counts(IM, dt_lt, 1), "6,7", "on at 6.4 bars: strip 7 (drawn) and 6 (it drains)")
+    check(IM.urgent(dt_lt(7)) and not IM.urgent(dt_lt(6)), "the drawn strip is urgent")
+    eq(wanted_counts(IM, dt_pos, 3), "", "on: no outline")
+    at(59.0); eq(wanted_counts(IM, dt_lt, 1), "5,6", "5.9 bars: strips 6 and 5")
+    at(5.0); eq(wanted_counts(IM, dt_lt, 1), "1", "half a bar: the 1-bar strip only")
+    check(IM.wanted("dt_gauge") and not IM.wanted("dt_ready_break"), "the gauge stays; ready / break only from 2 bars (as before)")
+    R.dt.on = false
+    -- free delays: 4 s for the strips, 10 s for the per-rank sets and outlines, 30 s for the rest
+    eq(IM.free_after(dt_lt(1)), 4.0, "4 s: the lightning strips")
+    for _, n in ipairs({ dt_pos(3), "style_r1", "style_dis_r1", "style_rankup_r4" }) do
+        eq(IM.free_after(n), 10.0, "10 s: " .. n)
+    end
+    for _, n in ipairs({ "dt_gauge", "dt_ready_break", "style_fx", "bars", "boss" }) do
+        eq(IM.free_after(n), 30.0, "30 s: " .. n)
+    end
+    -- a rank left behind is freed 10 s later (a climb from A to SSS: B stays wanted as a hit's landing rank)
+    d2d.Image = { new = function(p) return { path = p } end }
+    game.in_quest = true
+    hold_rank(4); step(2)
+    check(IM.ready("style_r4") and IM.ready("style_r5") and IM.ready("style_r2"), "A's sets loaded")
+    hold_rank(7); step(2)
+    eq(wanted_ranks(IM, "style_r"), "367", "SSS")
+    step(9 * 60)
+    check(IM.ready("style_r4") and IM.ready("style_r2"), "A and C 9 s after: still held")
+    step(60 + 2)
+    check(not IM.ready("style_r4") and not IM.ready("style_r5") and not IM.ready("style_r2"), "10 s after: A, S, C freed")
+    check(IM.ready("style_r7") and IM.ready("style_r3") and IM.ready("style_fx"), "the wanted ones stay")
+    hold_rank(0); game.in_quest = false; R.s.mp = 0.0
+    step(math.ceil(IM.FREE_AFTER_S * 60) + 2)
+    d2d.Image = nil
+    game.in_quest = q0
     step(2)
 end)
 

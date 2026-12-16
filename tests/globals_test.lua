@@ -6,7 +6,7 @@
 local ALLOWED = {}
 for name in ([[
     -- Lua 5.4
-    _G assert coroutine error ipairs math next os pairs pcall print rawget rawset require select setmetatable
+    _G assert collectgarbage coroutine error ipairs math next os pairs pcall print rawget rawset require select setmetatable
     getmetatable string table tonumber tostring type utf8 xpcall
     -- REFramework
     sdk re imgui d2d json log fs draw thread reframework Vector2f Vector3f Quaternion

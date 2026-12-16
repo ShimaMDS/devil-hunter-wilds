@@ -67,6 +67,14 @@ local function check(cond, what) if not cond then error("FAIL: " .. what, 2) end
 local function case(name, fn) cases = cases + 1; fn(); print("  ok    " .. name) end
 
 local hud = require("DevilHunterWilds.hud")
+-- 0.2.2: images load through images.lua. No index here (every path loads as itself, and the fake art above decides what
+-- exists); init() = a fresh registration (as after a device reset) with every set loaded now, as in a fight.
+local IM = require("DevilHunterWilds.images")
+IM.set_index(nil)
+-- (0.2.2 step 4) no crop table either: these cases check the layout against each image's full canvas; that a cropped
+-- image draws exactly where its canvas did is tests\crop_test.lua's job
+IM.set_crop(nil)
+local function init() IM.reset(); hud.init(); IM.preload() end
 local clock = 0
 hud.set_clock(function() return clock end)
 
@@ -82,7 +90,7 @@ end
 
 -- ---------------------------------------------------------------- tests
 case("init loads all 868 images, every file exists on disk", function()
-    hud.init()
+    init()
     check(img_made == 868, "images created: " .. img_made)
     check(#errors_logged == 0, "no load errors")
     for _, p in ipairs(img_paths) do
@@ -607,11 +615,11 @@ end)
 case("a missing effect image does not break drawing", function()
     local saved = d2d.Image.new
     d2d.Image.new = function(p) if p:find("effects/", 1, true) then return nil end return saved(p) end
-    hud.init()
+    init()
     set(5, 0.5); hud.theme.reset(); draw_at(T0 + 8000); draw_at(T0 + 8002)
     check(N >= 1 and not drew("effects/"), "letter drawn, no effects, no error")
     d2d.Image.new = saved
-    hud.init()
+    init()
     set(0, 0); draw_at(T0 + 8010); draw_at(T0 + 8011)
     check(#errors_logged >= 0, "ok")
 end)
@@ -831,14 +839,14 @@ case("missing fill_anim / dissolve / streak images are survived", function()
         if p:find("fill_anim/", 1, true) or p:find("dissolve", 1, true) or p:find("streak_", 1, true) then return nil end
         return saved(p)
     end
-    hud.init()
+    init()
     set(5, 0.5, 0.2); view.caution_left = 0.5; hud.theme.reset(); draw_at(T0 + 12000); draw_at(T0 + 12003); draw_at(T0 + 12010)
     check(true, "no error with caution dissolve images missing")
     view.caution, view.caution_left = nil, nil
     set(5, 0.5); draw_at(T0 + 12020); draw_at(T0 + 12030); draw_at(T0 + 12040)
     check(N >= 1 and not drew("fill_anim"), "letter drawn without overlay")
     d2d.Image.new = saved
-    hud.init()
+    init()
     set(0, 0); draw_at(T0 + 12100); draw_at(T0 + 12101)
 end)
 
@@ -846,7 +854,7 @@ case("audio: spectrum nil leaves the contour output exactly as before (golden va
     package.loaded["DevilHunterWilds.hud"] = nil; package.loaded["DevilHunterWilds.hud_dmc5"] = nil
     local h2 = require("DevilHunterWilds.hud")
     local clk = 0; h2.set_clock(function() return clk end)
-    h2.init()
+    IM.reset(); h2.init(); IM.preload()
     local v = { rank = 6, fill = 0.5, visible = true }
     for _, t in ipairs({ 100, 100.5, 101, 103.3, 104.1 }) do clk = t; h2.draw(v, nil, {}) end
     reset_calls(); LN, LN_G = 0, 0
@@ -858,6 +866,7 @@ case("audio: spectrum nil leaves the contour output exactly as before (golden va
     check(calls == 728, "line calls: " .. calls)
     check(math.abs(total - 2037474.182109) < 1e-3, string.format("output identical to the old code: %.6f", total))
     package.loaded["DevilHunterWilds.hud"] = hud; package.loaded["DevilHunterWilds.hud_dmc5"] = hud.theme
+    init()   -- (0.2.2) the image sets belong to the module that registered them last: give them back to ours
 end)
 
 case("audio: a loud low band moves the outer ring more than a high band; loud high moves the inner ring more", function()
@@ -979,14 +988,14 @@ case("warning halo off (the default): no salmon ring or pink image on a decay dr
 end)
 
 case("pink halo art: image (and optional frames) replace the d2d.circle ring; the circle is the fallback", function()
-    PINK_ART = true; hud.init()
+    PINK_ART = true; init()
     set(3, 0.0); draw_at(T0 + 17200); draw_at(T0 + 17210)
     set(2, 0.0); local t = T0 + 17220
     draw_ev(t, down_event(3, 2, "decay"))
     local seen = false
     for k = 0, 60 do draw_at(t + 0.55 + k * 0.01); if drew("effects/halo_pink") then seen = true end; check(RINGS == 0, "no circle ring when the art exists") end
     check(seen, "halo_pink image drawn at the ghost-in")
-    PINK_ART = "single"; hud.init()                      -- only halo_pink.png: one image that expands and fades
+    PINK_ART = "single"; init()                      -- only halo_pink.png: one image that expands and fades
     set(0, 0); draw_at(T0 + 17300); draw_at(T0 + 17301)
     set(3, 0.0); draw_at(T0 + 17310); draw_at(T0 + 17320)
     set(2, 0.0); t = T0 + 17330
@@ -999,7 +1008,7 @@ case("pink halo art: image (and optional frames) replace the d2d.circle ring; th
         check(RINGS == 0, "no circle with the single image")
     end
     check(w0 and w1 and w1 > w0, "the single ring image expands")
-    PINK_ART = false; hud.init()
+    PINK_ART = false; init()
     set(0, 0); draw_at(T0 + 17400); draw_at(T0 + 17401)
     set(3, 0.0); draw_at(T0 + 17500); draw_at(T0 + 17510)
     set(2, 0.0); t = T0 + 17520
@@ -1150,7 +1159,7 @@ case("audio: dist_input ripples: spawn 0.1, approach 1.0 smoothly at ~7 / s, res
 end)
 
 case("rank-up landing flipbook: plays once per rank-up at the landing, behind the letter, 1.6 canvas, cross-faded; not on drops or forced-rank tests", function()
-    RANKUP_FRAMES = { C = 20, S = 24 }; hud.init()
+    RANKUP_FRAMES = { C = 20, S = 24 }; init()
     local function frames_seen(rk)
         local seen, n = {}, 0
         for i = 1, math.min(N, MAXR) do
@@ -1191,7 +1200,7 @@ case("rank-up landing flipbook: plays once per rank-up at the landing, behind th
     set(2, 0.5); draw_ev(t2, down_event(5, 2, "decay")); draw_at(t2 + 1.0)
     check(select(2, frames_seen("C")) == 0, "no landing flipbook on a decay drop")
     -- rank without art keeps its old behaviour (burst for S+)
-    RANKUP_FRAMES = { C = 20 }; hud.init()
+    RANKUP_FRAMES = { C = 20 }; init()
     set(0, 0); draw_at(T0 + 22900); draw_at(T0 + 22901)
     set(5, 0.5); t = T0 + 23000; draw_at(t); draw_at(t + 0.2 + 0.05)
     check(drew("burst_fire") and not drew("rankup_S"), "no S art: the old burst still plays")
@@ -1212,11 +1221,11 @@ case("rank-up landing flipbook: plays once per rank-up at the landing, behind th
     check(select(2, frames_seen("C")) >= 1, "a cycle step D -> C inside the test plays the landing flipbook")
     settings.hud_test = nil
     set(0, 0); draw_at(T0 + 23400); draw_at(T0 + 23401)
-    RANKUP_FRAMES = {}; hud.init()
+    RANKUP_FRAMES = {}; init()
 end)
 
 case("rank-up art missing: no effect, no error", function()
-    RANKUP_FRAMES = {}; hud.init()
+    RANKUP_FRAMES = {}; init()
     local e0 = #errors_logged
     set(0, 0); draw_at(T0 + 24000); draw_at(T0 + 24001)
     for r = 1, 7 do
@@ -1228,7 +1237,7 @@ case("rank-up art missing: no effect, no error", function()
 end)
 
 case("rank-up flipbook: no allocation per draw", function()
-    RANKUP_FRAMES = { D = 24, C = 24, B = 24, A = 24, S = 24, SS = 24, SSS = 24 }; hud.init()
+    RANKUP_FRAMES = { D = 24, C = 24, B = 24, A = 24, S = 24, SS = 24, SSS = 24 }; init()
     local function cycle(n)
         collectgarbage("collect"); collectgarbage("stop")
         local b = collectgarbage("count")
@@ -1243,8 +1252,48 @@ case("rank-up flipbook: no allocation per draw", function()
     cycle(200)
     local g1, g2 = cycle(1000), cycle(6000)
     check(g2 - g1 < 1.5, string.format("growth: %.3f / %.3f KB", g1, g2))
-    RANKUP_FRAMES = {}; hud.init()
+    RANKUP_FRAMES = {}; init()
     set(0, 0); draw_at(T0 + 27000); draw_at(T0 + 27001)
+end)
+
+-- 0.2.2 step 2 (2026-12-16): the rank art is one set per rank and only the ranks around the current one are loaded
+case("per-rank sets: a rank not loaded yet draws none of its art and doesn't fail; its landing art plays only once its set is complete", function()
+    RANKUP_FRAMES = { S = 24 }
+    IM.reset(); hud.init()
+    for r = 1, 7 do IM.want("style_r" .. r, false); IM.want("style_dis_r" .. r, false); IM.want("style_rankup_r" .. r, false) end
+    IM.want("style_halo_pink", false)
+    IM.preload("style_r4", "style_fx")                 -- A and the shared effects loaded; S and its landing art not
+    local e0 = #errors_logged
+    hud.theme.reset()
+    set(0, 0); draw_at(T0 + 28000); draw_at(T0 + 28001)
+    set(4, 0.5); draw_at(T0 + 28100); draw_at(T0 + 28102)
+    check(drew("letter_A_"), "A (loaded) draws")
+    set(5, 0.5); local t = T0 + 28200; draw_at(t)        -- A -> S: S's set not loaded
+    for k = 1, 30 do
+        draw_at(t + k * 0.05)
+        check(not drew("_S_") and not drew("word_S") and not drew("rankup_S"), "nothing of S drawn while its set isn't loaded")
+    end
+    check(#errors_logged == e0, "no errors")
+    -- S's sets now loaded, its landing art too: the next rank-up to S plays the art (not the burst)
+    set(4, 0.5); draw_at(T0 + 28400); draw_at(T0 + 28402)
+    IM.preload("style_r5", "style_rankup_r5")
+    set(5, 0.5); t = T0 + 28500; draw_at(t); draw_at(t + 0.2 + 0.05)
+    check(drew("rankup_S_") and not drew("burst_fire"), "S's landing art plays once its set is complete")
+    check(drew("letter_S_"), "and S's letter draws")
+    -- the landing art partly loaded (its set not complete): played as without the art (the burst)
+    set(4, 0.5); draw_at(T0 + 28600); draw_at(T0 + 28602)
+    IM.reset(); hud.init()
+    IM.want("style_rankup_r5", false)                  -- (wanted since the preload above)
+    IM.preload("style_r4", "style_r5", "style_fx")
+    local b = IM.BUDGET_MS
+    IM.BUDGET_MS = 0                                   -- one image a step: the art's set stays incomplete
+    IM.want("style_rankup_r5", true); IM.step(0)
+    IM.BUDGET_MS = b
+    check(not IM.ready("style_rankup_r5"), "(S's landing art still loading)")
+    set(5, 0.5); t = T0 + 28700; draw_at(t); draw_at(t + 0.2 + 0.05)
+    check(drew("burst_fire") and not drew("rankup_S_"), "an incomplete landing art set: the burst plays instead")
+    set(0, 0); draw_at(T0 + 28800); draw_at(T0 + 28801)
+    RANKUP_FRAMES = {}; init()
 end)
 
 print(string.format("%d cases passed", cases))

@@ -88,12 +88,26 @@ local cur_dead_t = nil
 local frame_n, next_sel = 0, 0
 local scene_addr = nil
 local hit_enemy, hit_t = nil, -100.0
+local hit_go = nil             -- the last-hit monster's GameObject (validity check, see valid())
 local name_method, SM, SMT, PM_T
 local FORGET_S = 60.0
 
 local function addr_of(obj)
     local a = obj and obj:get_address()
     return a
+end
+
+-- 2026-12-16: a GameObject an area load destroyed answers get_Valid = false; calling into its components instead
+-- (get_IsDie, get_HealthMgr, ...) is an access violation inside the engine (seen in the log 13:43:49, right before an
+-- endless loading screen). Every cached monster keeps its GameObject from when it was valid and is checked first.
+local function valid(go)
+    if go == nil then return false end
+    local ok, v = pcall(go.call, go, "get_Valid")
+    return ok and v == true
+end
+local function go_of(comp)
+    local ok, go = pcall(comp.call, comp, "get_GameObject")
+    return ok and go or nil
 end
 
 -- the EmContext of an EnemyCharacter
@@ -137,11 +151,14 @@ local function entry_for(enemy, browser)
     local id = addr_of(enemy)
     if id == nil then return nil end
     local c = cache[id]
+    if c ~= nil and not valid(c.go) then cache[id], c = nil, nil end   -- a stale entry (the object was destroyed): fresh one
     if c == nil then
+        local go = go_of(enemy)
+        if not valid(go) then return nil end
         local hm = enemy:call("get_HealthMgr")
         if hm == nil then return nil end
         local em = em_of(enemy)
-        c = { id = id, enemy = enemy, hm = hm, em = em, cond = nil, browser = browser or (em and em:call("get_Browser")), name = nil,
+        c = { id = id, enemy = enemy, go = go, hm = hm, em = em, cond = nil, browser = browser or (em and em:call("get_Browser")), name = nil,
             st = 0.0, st_max = 0.0, tired = false, angry = false, anger = nil, tl = 0.0, tl_at = 0.0, tlen = 0.0, dead = false, has_st = false, used = 0.0 }
         local conds = c.em and c.em:get_field("Conditions")
         c.cond = conds and conds:call("get_Tired")
@@ -167,6 +184,7 @@ end
 
 -- stamina / tired / dead flag: every SELECT_EVERY frames (the tired timer is extrapolated in between)
 local function refresh(c, now)
+    if not valid(c.go) then c.dead, c.gone = true, true; return end   -- destroyed (area load): no call into it
     local cond = c.cond
     if cond then
         local st, mx = num(cond:call("get_Stamina")), num(cond:call("get_DefaultStamina"))
@@ -214,6 +232,8 @@ local function refresh(c, now)
     local b = c.browser
     c.dead = false
     if b then
+        -- the browser's own validity first (as src_lock does): get_IsDie on a browser whose character is gone faults
+        if b:call("get_IsCharacterValid") ~= true then c.dead = true; return end
         if b:call("get_IsDie") == true or b:call("get_IsCapture") == true then c.dead = true end
     end
     -- capture threshold (see M.capture_mark)
@@ -268,6 +288,7 @@ end
 local function src_hit(now)
     if hit_enemy ~= nil and now - hit_t > HIT_KEEP_S then hit_enemy = nil end     -- don't keep the object referenced
     if hit_enemy == nil then return nil end
+    if not valid(hit_go) then hit_enemy, hit_go = nil, nil; return nil end   -- destroyed since the hit
     if not alive(hit_enemy) then return nil end
     return hit_enemy, nil
 end
@@ -320,11 +341,12 @@ end
 
 function M.note_hit(enemy, t)
     hit_enemy, hit_t = enemy, t
+    hit_go = enemy and go_of(enemy) or nil   -- valid at hit time
 end
 
 function M.reset()
     cache, cur, cur_dead_t = {}, nil, nil
-    hit_enemy, hit_t = nil, -100.0
+    hit_enemy, hit_t, hit_go = nil, -100.0, nil
     next_sel = 0
     M.status_text = "none"
 end
@@ -389,6 +411,12 @@ local function read_inner(inp, now)
     end
     local c = cur
     if not c then return false end
+    -- every frame, before touching the monster: one get_Valid on its GameObject (an area load destroys it mid-selection)
+    if not valid(c.go) then
+        cache[c.id] = nil
+        cur, cur_dead_t = nil, nil
+        return false
+    end
     local hm = c.hm
     local hp, mx = num(hm:call("get_Health")), num(hm:call("get_MaxHealth"))
     if not (hp and mx) or mx <= 0 then return false end

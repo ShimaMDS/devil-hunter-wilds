@@ -380,6 +380,11 @@ d2d = {
 local errors_logged = {}
 log = { error = function(m) errors_logged[#errors_logged + 1] = m end }
 local HB = require("DevilHunterWilds.hud_bars")
+-- 0.2.2: images load through images.lua. No index here (every path loads as itself: the counts and paths below are the
+-- art's names); init() = a fresh registration with every set loaded now, as after a fight's preload.
+local IM = require("DevilHunterWilds.images")
+IM.set_index(nil)
+local function init() IM.reset(); HB.init(); IM.preload(); return HB.counts() end
 local cfg = { bars_x = 4.0, bars_y = 5.0, bars_scale = 0.7, bars_glass = false }
 
 local function draw(view, c)
@@ -391,19 +396,21 @@ end
 local function count(pat) local n = 0 for i = 1, N do if last[i]:find(pat) then n = n + 1 end end return n end
 
 case("images: every name is loaded once, nothing missing with a fake loader", function()
-    local loaded, missing = HB.init()
+    local loaded, missing = init()
     eq(missing, 0, "missing")
     -- 5 x 32 cell steps + 4 x (8 + 64) stamina + 7 singles
     eq(loaded, 160 + 288 + 28 + 7, "loaded")
     -- a loader with no file: counted, and drawing skips them
     local real = d2d.Image.new
     d2d.Image.new = function() return nil end
-    local l2, m2 = HB.init()
+    local l2, m2 = init()
     eq(l2, 0, "none loaded"); eq(m2, 160 + 288 + 28 + 7, "all missing")
+    eq(#errors_logged, 2, "images.lua logs each set's missing images once (bars, glass)")
+    for i = #errors_logged, 1, -1 do errors_logged[i] = nil end
     local st = new_state()
     eq(draw(st.view), 0, "nothing drawn without images (and no error)")
     d2d.Image.new = real
-    HB.init()
+    init()
 end)
 
 case("draw counts: full health, a hit with a chunk, 150 max with row 2, exhausted, tough, and the worst case", function()
@@ -661,7 +668,7 @@ case("stamina fill end moves smoothly: whole slices plus the squeezed partial sl
 end)
 
 case("stamina pieces meet exactly on whole pixels: no gap (black line), no overlap (gray line), at every fill", function()
-    HB.init()
+    init()
     local worst = 0
     for k = 1, 299 do
         local st = new_state({ st = 150 * k / 300, st_max = 150 })

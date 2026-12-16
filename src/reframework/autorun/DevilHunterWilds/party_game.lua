@@ -159,6 +159,14 @@ local function read_inner(rows)
     for i = 1, MAX_ROWS do rows[i].ok, row_ok[i] = false, false end
     M.rows = 0
     if not G.comp then return end
+    -- 2026-12-16: an area load can destroy GUI020011 between two resolves; calling into it then faults inside the engine
+    -- (the log at 13:43:49: get_DrawSelf, right before an endless loading screen). One get_Valid on its GameObject first.
+    local okv, gv = pcall(G.go.call, G.go, "get_Valid")
+    if not (okv and gv == true) then
+        G.go, G.comp, G.all = nil, nil, nil
+        next_resolve = frame_n + RETRY_EVERY
+        return
+    end
     local list = G.comp:get_field("_MemberInfoGUIList")
     local n = list and list:get_size() or 0
     if n > MAX_ROWS then n = MAX_ROWS end

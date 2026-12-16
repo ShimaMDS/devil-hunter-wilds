@@ -279,6 +279,14 @@ d2d = {
     end,
 }
 local HD = require("DevilHunterWilds.hud_dt")
+-- 0.2.2: images load through images.lua. No index here (every path loads as itself); init() = a fresh registration with
+-- every DT set loaded now, as once the gauge has reached 2 bars.
+local IM = require("DevilHunterWilds.images")
+IM.set_index(nil)
+-- (0.2.2 step 4) no crop table either: these cases check the layout against each image's full canvas; that a cropped
+-- image draws exactly where its canvas did is tests\crop_test.lua's job
+IM.set_crop(nil)
+local function init() IM.reset(); HD.init(); IM.preload(); return HD.counts() end
 local cfg = { dt_hud_x = 12.9, dt_hud_y = 11.8, dt_hud_scale = 0.7 }
 local function new_view(t)
     return { visible = true, now = t or 100.0, gauge = 0.0, on = false, need = 30.0,
@@ -293,19 +301,19 @@ end
 local function count(pat) local n = 0 for i = 1, N do if paths[i]:find(pat) then n = n + 1 end end return n end
 
 case("hud_dt: init loads every piece once (980), a missing one is counted and skipped", function()
-    local loaded, missing = HD.init()
+    local loaded, missing = init()
     eq(missing, 0, "missing")
     eq(loaded, 1 + 1 + 31 + 95 + 8 + 8 * 113 + 44 + 10 * 32 + 32, "frame + back plate + 31 fills + 95 loop + 8 outlines + 8 x 113 glints + 44 ready + 10 x 32 lightning + 32 specks")
     missing_pat = "dt_fill"
-    local l2, m2 = HD.init()
+    local l2, m2 = init()
     eq(m2, 31 + 95, "all fills missing"); eq(l2, loaded - 126, "the rest loaded")
     eq(draw(new_view()) > 0, true, "still draws what exists")
     missing_pat = "."
-    local l3, m3 = HD.init()
+    local l3, m3 = init()
     eq(l3, 0, "none"); eq(m3, loaded, "all missing")
     eq(draw(new_view()), 0, "nothing drawn, no error")
     missing_pat = nil
-    HD.init()
+    init()
 end)
 
 local function loop_name(t) return ("DevilHunterWilds/bars/dt/dt_fill_s32_%02d.png"):format(math.floor(t * 20) % 95) end
@@ -371,6 +379,40 @@ case("hud_dt: DT on: the draining cell stays complete, lightning follows the gau
     v.t_on = 100.0 - 7.5 / 60; draw(v); eq(paths[N], "DevilHunterWilds/bars/dt/dt_break_07.png", "frame 7"); near(alphas[N], 0.35, "faint, as in DMC5", 1e-9)
     eq(count("dt_ready") + count("dt_burst"), 0, "no smoke at activation (DMC5 plays it at 3 bars)")
     v.t_on = 100.0 - 32.5 / 60; draw(v); eq(count("dt_break"), 0, "over after 32 frames")
+end)
+
+-- 0.2.2 step 3 (2026-12-16): the outline and the lightning load per bar count; the main script wants the count
+-- possible_n / lightning_n name, so they must name exactly what gauge_draw draws
+case("hud_dt (0.2.2 step 3): possible_n / lightning_n name the drawn variant; one set per bar count; an unloaded one is skipped", function()
+    init()
+    local function drawn(pat) for i = 1, N do local m = paths[i]:match(pat) if m then return tonumber(m) end end return nil end
+    for k = 0, 200 do
+        local g = k / 2 + (k % 3) * 0.01               -- 0 .. 100, whole and part bars
+        local v = new_view(); v.gauge = g
+        draw(v)
+        local n = drawn("dt_possible_(%d%d)%.png$")
+        local pn = HD.possible_n(g)
+        if pn >= 3 then eq(n, pn, "off, gauge " .. g .. ": the outline drawn") else eq(n, nil, "off, gauge " .. g .. ": no outline") end
+        v.on = true; draw(v)
+        eq(drawn("dt_lightning_(%d%d)_") or 0, HD.lightning_n(g), "on, gauge " .. g .. ": the strip drawn")
+    end
+    eq(HD.lightning_n(1.0), 1, "0.1 bars: the 1-bar strip"); eq(HD.lightning_n(0.2), 0, "0.02 bars: none")
+    eq(HD.lightning_n(150), 10, "capped at 10"); eq(HD.possible_n(150), 10, "capped at 10")
+    eq(#HD.SETS, 2 + 8 + 10, "dt_gauge, dt_ready_break, 8 outlines, 10 strips")
+    -- only the gauge and outline 5 loaded: outline 5 draws, outline 6 is skipped (no error); the strips likewise
+    for _, name in ipairs(HD.SETS) do IM.want(name, false) end
+    IM.reset(); HD.init(); IM.preload("dt_gauge", "dt_possible_n05")
+    local l = IM.counts("dt_possible_n05")
+    eq(l, 1 + 113, "outline 5's set: its base and its 113 glints")
+    local v = new_view(); v.gauge = 55.0
+    draw(v); eq(count("dt_possible_05"), 2, "5 bars: outline 5 with its glint")
+    v.gauge = 64.0
+    eq(draw(v), 1 + 10 + 6 + 3 + 1, "6.4 bars, outline 6 not loaded: the cells only (6 complete, 3 mid-blend, a part cell)")
+    eq(count("dt_possible"), 0, "no outline")
+    v.on = true; draw(v); eq(count("dt_lightning"), 0, "strip 7 not loaded: none")
+    IM.preload("dt_lightning_n07")
+    draw(v); eq(count("dt_lightning_07_"), 1, "loaded: drawn")
+    init()
 end)
 
 case("hud_dt: ready at 3 bars: the outline shrinks in, then DMC5's flash and smoke under the cells", function()

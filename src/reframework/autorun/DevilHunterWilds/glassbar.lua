@@ -5,6 +5,7 @@
 -- pre-cut pieces: a coarse prefix (eighths) plus 64 narrow slices per colour. A "set" is { p = { [colour] = { [1..8] } },
 -- q = { [colour] = { [1..7] } }, f = { [colour] = { [0..63] } } } of d2d images. Nothing here allocates per call.
 local model = require("DevilHunterWilds.bars_model")
+local IM = require("DevilHunterWilds.images")
 
 local M = {}
 local floor = math.floor
@@ -16,9 +17,13 @@ local alpha_ok = true
 M.STEP_COLS = (model.X1 - model.X0) * model.W / 64
 
 -- d2d's opacity looks too strong at low values (docs\game-facts.md): square it; never pass more than 1.
+-- (x, y, w, h) = where the image's ORIGINAL canvas goes; a cropped image (0.2.2 step 4: the DT gauge's art, never the
+-- bar pieces) is drawn at its own part of it (IM.place), so it looks exactly as the full canvas did.
+local place = IM.place
 function M.image(im, x, y, w, h, a)
     if im == nil or a <= 0.003 then return end
     M.draws = M.draws + 1
+    x, y, w, h = place(im, x, y, w, h)
     if a >= 0.997 then
         d2d.image(im, x, y, w, h)
     elseif alpha_ok then
@@ -74,13 +79,14 @@ function M.layer(set, colour, p, s0, s1, ff, a, bx, by, bw, bh)
     end
 end
 
--- Loads the images of one colour into a set. `load` = fn(path) -> image or nil (counts what it loads);
--- names are <dir><colour>_p<k>.png (1..8), _q<k> (1..7), _f<jj> (00..63).
-function M.load_colour(set, c, dir, name, load)
+-- Registers the images of one colour of a set (0.2.2, 2026-12-16: was load_colour, which loaded them at once): makes the
+-- colour's tables and calls add(tbl, key, path) per image (images.lua's set_slots: the handle arrives when its set loads,
+-- a piece not loaded yet is nil and M.image skips it); names are <dir><colour>_p<k>.png (1..8), _q<k> (1..7), _f<jj> (00..63).
+function M.add_colour(set, c, dir, name, add)
     set.p[c], set.q[c], set.f[c] = {}, {}, {}
-    for p = 1, 8 do set.p[c][p] = load(string.format("%s%s_p%d.png", dir, name, p)) end
-    for p = 1, 7 do set.q[c][p] = load(string.format("%s%s_q%d.png", dir, name, p)) end
-    for j = 0, 63 do set.f[c][j] = load(string.format("%s%s_f%02d.png", dir, name, j)) end
+    for p = 1, 8 do add(set.p[c], p, string.format("%s%s_p%d.png", dir, name, p)) end
+    for p = 1, 7 do add(set.q[c], p, string.format("%s%s_q%d.png", dir, name, p)) end
+    for j = 0, 63 do add(set.f[c], j, string.format("%s%s_f%02d.png", dir, name, j)) end
 end
 
 function M.new_set() return { p = {}, q = {}, f = {} } end

@@ -1,6 +1,6 @@
 -- Devil Hunter - Wilds: the Devil Trigger HUD (docs\spec-b5-1-level1.md section 3): DMC5's DT gauge (ten cells) as DMC5
--- draws it. d2d drawing of the view the glue fills each frame. M.init() loads every image once and counts the missing ones
--- (a missing image is skipped, never an error); M.draw(view, cfg) only draws (no tables, closures or strings per draw).
+-- draws it. d2d drawing of the view the glue fills each frame. M.init() registers the images with images.lua (loaded while
+-- wanted, 0.2.2; a missing or not yet loaded image is skipped, never an error); M.draw(view, cfg) only draws (no tables, closures or strings per draw).
 -- Pieces: art\dmc5-bars\dt (round 4, 2026-12-15: DMC5's own DT shaders and HUD effect, calibrated on lossless 60 fps
 -- captures of DMC5, art\dmc5-bars\reference\dt\live2), staged to images\DevilHunterWilds\bars\dt\. What each state draws
 -- (layout_dt.json states_summary; docs\dmc5-dt-hud-live.md):
@@ -19,6 +19,7 @@
 -- happened is -1000. cfg = the settings (dt_hud_x / y / scale).
 local G = require("DevilHunterWilds.glassbar")
 local DELTAS = require("DevilHunterWilds.dt_possible_deltas")
+local IM = require("DevilHunterWilds.images")
 
 local M = {}
 local floor, sqrt = math.floor, math.sqrt
@@ -74,40 +75,75 @@ local pos_delta = {}                          -- [3..10][frame 1..56]
 local ready = {}                              -- [1..44]
 local lightning = {}                          -- [bars 1..10][frame 1..32]
 local spark = {}                              -- [1..32]
-local frame_img, back_img
-local loaded, missing = 0, 0
+local one = {}                                -- one.frame, one.back
 
 M.draws = 0                                    -- image draws in the last M.draw (tests and the menu read it)
 
-local function load_one(path)
-    local ok, im = pcall(d2d.Image.new, DIR .. path)
-    if ok and im then loaded = loaded + 1; return im end
-    missing = missing + 1
-    return nil
-end
-
+-- Registers the image sets with the image manager (images.lua, 0.2.2, 2026-12-16), so each can be wanted on its own:
+-- "dt_gauge" (frame, back plate, part fills, the complete cell's loop), "dt_ready_break" (the 3-bar burst, the
+-- activation specks), and per bar count (0.2.2 step 3, 2026-12-16: measured, all the DT effect art held ~1,230 images
+-- once the gauge reached 2 bars, though only one bar count's art is drawn at a time) "dt_possible_nNN" (NN = 03..10: the
+-- outline round NN cells, its base and its 113 glint frames) and "dt_lightning_nNN" (NN = 01..10: the strip's 32
+-- frames). Which count is drawn: M.possible_n / M.lightning_n below. Loads nothing itself; a piece not loaded (yet) is
+-- nil and skipped (G.image).
+M.SET_POSSIBLE, M.SET_LIGHTNING = {}, {}       -- [n] = the set's name (the main script's image_wants uses them)
+for n = 3, 10 do M.SET_POSSIBLE[n] = ("dt_possible_n%02d"):format(n) end
+for b = 1, 10 do M.SET_LIGHTNING[b] = ("dt_lightning_n%02d"):format(b) end
+local SETS = { "dt_gauge", "dt_ready_break" }
+for n = 3, 10 do SETS[#SETS + 1] = M.SET_POSSIBLE[n] end
+for b = 1, 10 do SETS[#SETS + 1] = M.SET_LIGHTNING[b] end
+M.SETS = SETS
 function M.init()
-    loaded, missing = 0, 0
-    if not (d2d and d2d.Image and d2d.Image.new) then return 0, 0 end   -- no image API (stub engines): nothing to load
-    frame_img = load_one("dt_frame.png")
-    back_img = load_one("dt_back.png")
-    for s = 1, 31 do fill[s] = load_one(string.format("dt_fill_s%02d.png", s)) end
-    for f = 1, FILL_FRAMES do loop[f] = load_one(string.format("dt_fill_s32_%02d.png", f - 1)) end
-    for n = 3, 10 do
-        pos_base[n] = load_one(string.format("dt_possible_%02d.png", n))
-        pos_delta[n] = pos_delta[n] or {}
-        for f = 1, POS_FRAMES do pos_delta[n][f] = load_one(string.format("dt_possible_%02d_%03d.png", n, f - 1)) end
+    local fmt = string.format
+    IM.set_slots("dt_gauge", function(add)
+        add(one, "frame", DIR .. "dt_frame.png")
+        add(one, "back", DIR .. "dt_back.png")
+        for s = 1, 31 do add(fill, s, DIR .. fmt("dt_fill_s%02d.png", s)) end
+        for f = 1, FILL_FRAMES do add(loop, f, DIR .. fmt("dt_fill_s32_%02d.png", f - 1)) end
+    end)
+    for n = 3, 10 do                           -- (step 3) one set per outline: its base goes with its glints
+        IM.set_slots(M.SET_POSSIBLE[n], function(add)
+            add(pos_base, n, DIR .. fmt("dt_possible_%02d.png", n))
+            pos_delta[n] = pos_delta[n] or {}
+            for f = 1, POS_FRAMES do add(pos_delta[n], f, DIR .. fmt("dt_possible_%02d_%03d.png", n, f - 1)) end
+        end)
     end
-    for f = 1, RD_FRAMES do ready[f] = load_one(string.format("dt_ready_%02d.png", f - 1)) end
-    for b = 1, 10 do
-        lightning[b] = lightning[b] or {}
-        for f = 1, LT_FRAMES do lightning[b][f] = load_one(string.format("dt_lightning_%02d_%02d.png", b, f - 1)) end
+    IM.set_slots("dt_ready_break", function(add)
+        for f = 1, RD_FRAMES do add(ready, f, DIR .. fmt("dt_ready_%02d.png", f - 1)) end
+        for f = 1, BR_FRAMES do add(spark, f, DIR .. fmt("dt_break_%02d.png", f - 1)) end
+    end)
+    for b = 1, 10 do                           -- (step 3) one set per strip length
+        IM.set_slots(M.SET_LIGHTNING[b], function(add)
+            lightning[b] = lightning[b] or {}
+            for f = 1, LT_FRAMES do add(lightning[b], f, DIR .. fmt("dt_lightning_%02d_%02d.png", b, f - 1)) end
+        end)
     end
-    for f = 1, BR_FRAMES do spark[f] = load_one(string.format("dt_break_%02d.png", f - 1)) end
-    return loaded, missing
 end
 
-function M.counts() return loaded, missing end
+-- (step 3, 2026-12-16) Which bar count's art gauge_draw draws for a gauge (0..100), so the main script wants exactly
+-- that set. The outline (DT off): floor(bars), up to 10; drawn only from 3 (the 3-bar ready intro draws outline 3).
+-- The lightning (DT on): the strip of the next whole bar count, ceil(bars) up to 10; 0 = none (0.02 bars or less).
+function M.possible_n(gauge)
+    local n = floor(gauge / 10)
+    return n > 10 and 10 or n
+end
+function M.lightning_n(gauge)
+    local x = gauge / 10
+    if x > 10 then x = 10 end
+    if x <= 0.02 then return 0 end
+    local b = floor(x)
+    if b < x then b = b + 1 end
+    return b
+end
+
+function M.counts()
+    local l, m = 0, 0
+    for i = 1, #SETS do
+        local a, b = IM.counts(SETS[i])
+        l, m = l + a, m + b
+    end
+    return l, m
+end
 
 local image = G.image
 
@@ -159,7 +195,7 @@ local function gauge_draw(view, cfg, sw, sh)
     local bars = view.gauge / 10
     local rf = on and -1 or floor((t - view.t_ready) * 60)   -- frames since the gauge reached 3 bars (DT off only)
 
-    image(back_img, ax + BK_X_U * u, ay + BK_Y_U * u, BK_W_U * u, BK_H_U * u, 1.0)
+    image(one.back, ax + BK_X_U * u, ay + BK_Y_U * u, BK_W_U * u, BK_H_U * u, 1.0)
 
     -- ready burst next: DMC5 draws it under the cells
     local bf = rf - RD_BURST_AT + 1
@@ -182,7 +218,7 @@ local function gauge_draw(view, cfg, sw, sh)
         local h = (big and BIG_H_U or SMALL_H_U) * u
         local x = ax + CX_U[k + 1] * u - w * 0.5
         local y = ay + (big and BIG_CY_U or SMALL_CY_U) * u - h * 0.5
-        image(frame_img, x, y, w, h, 1.0)
+        image(one.frame, x, y, w, h, 1.0)
         local f = bars - k
         if f > 0 then
             local s = (on or f >= 1) and 32 or floor(f * 32 + 0.5)   -- fill_steps: 0 = frame only; in DT, complete

@@ -98,6 +98,42 @@ case("grace: unwanted for FREE_AFTER_S frees the set (one full GC); wanted again
     eq(created, 8, "wanted again after the free: loaded again (the GC took the old handles)")
 end)
 
+-- 0.2.3 (2026-12-16): hold = nothing is freed (a quest or a fight)
+case("hold: nothing is freed however long; the free delay counts from the step after hold ends; reset still drops", function()
+    fresh(nil)
+    local clock0 = now_ms                       -- (the later cases' budget counts depend on the fake clock: leave it as found)
+    local slot = {}
+    IM.set("a", function() return paths(3, "a/%02d.png") end, function(i, im) slot[i] = im end)
+    IM.want("a", true); step(200.0)
+    eq(created, 3, "loaded")
+    IM.want("a", false)
+    IM.set_hold(true)
+    eq(IM.hold, true, "hold is on")
+    local frees = IM.frees
+    step(201.0); step(400.0); step(10000.0)
+    eq(count_non_nil(slot, 3), 3, "held: kept however long")
+    eq(IM.frees, frees, "no free batch (no full GC)")
+    IM.want("a", true); step(10001.0); IM.want("a", false)    -- loading is unchanged: a wanted set still loads
+    IM.set_hold(false)
+    eq(IM.hold, false, "hold is off")
+    step(10002.0); step(10002.0 + IM.FREE_AFTER_S - 1)
+    eq(count_non_nil(slot, 3), 3, "counted from the hold-off step, not from when it became unwanted")
+    eq(IM.frees, frees, "still no free")
+    step(10002.0 + IM.FREE_AFTER_S)
+    eq(count_non_nil(slot, 3), 0, "freed after its delay from the hold-off step")
+    eq(IM.frees, frees + 1, "one free batch")
+    -- reset drops everything even while held
+    IM.want("a", true); step(20000.0)
+    eq(count_non_nil(slot, 3), 3, "loaded again")
+    IM.set_hold(true)
+    IM.reset()
+    eq(count_non_nil(slot, 3), 0, "reset drops while held")
+    check(not IM.ready("a"), "not ready after the reset")
+    IM.set_hold(false)
+    IM.want("a", false)
+    now_ms = clock0
+end)
+
 -- 0.2.2 step 3 (2026-12-16): a per-set free delay (the per-rank and per-bar-count sets: FREE_SHORT_S)
 case("free delay per set: given with want, kept until changed; the others keep FREE_AFTER_S", function()
     fresh(nil)

@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "0.2.2"
+local VERSION = "0.2.3"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -879,16 +879,37 @@ local function image_wants(v, on)
     if not IM then return end
     local W = IM.want
     if not on then
+        IM.set_hold(false)                           -- (0.2.3) disabled: nothing held, everything unwanted
         for i = 1, #IMAGE_SETS do W(IMAGE_SETS[i], false) end
         return
     end
     local bg = game.bgm
     local fight = game.in_quest or (bg ~= nil and bg.battle == true) or (cur_view ~= nil and (cur_view.rank or 0) > 0)
         or kinp.ok or (v.hud_test and true or false)
+    -- (0.2.3, 2026-12-16) nothing is freed in a quest or a fight (spec-0.2.3-images.md): rank sets freed 10 s after use and
+    -- decoded again cost 13 % of the main thread's samples in a fight. The hub (no quest, no fight) frees as in 0.2.2.
+    -- Setting images_keep (default on) = this hold + the preload below; off = exactly 0.2.2 (less VRAM in quests, up to
+    -- ~1.2 GB measured, for 8 GB cards that need it).
+    -- (0.2.3, 2026-12-16, spec-0.2.3-images.md part 2) lean only in the Grand Hub (game.in_hub, stage 502): anywhere else
+    -- (field, base camps, arena, training area) nothing is freed and the fight sets preload while calm, in a quest or
+    -- not, so a field fight start loads nothing. Keep off: exactly 0.2.2.
+    local keep = v.images_keep and true or false
+    local away = not game.in_hub
+    IM.set_hold(keep and (fight or away))
     local style = v.hud_show and fight
     -- the rank the HUD shows: the HUD test's forced rank, else the core's
     local test = type(v.hud_test) == "number"
     local rk = test and v.hud_test or (cur_view ~= nil and cur_view.rank) or 0
+    -- (0.2.3) the calm window of a quest: in the quest, no battle yet, rank 0. Every set the settings can draw in a fight
+    -- is also wanted (never urgent), so the fight finds them loaded. Out of the window the extra wants stop; hold keeps
+    -- what was loaded.
+    -- (0.2.3) the calm window is anywhere away from the hub, not only in a quest
+    local pre = keep and away and not (bg ~= nil and bg.battle == true) and rk == 0
+        and not v.hud_test
+    local pre_hud = pre and v.hud_show
+    local pre_fx = pre_hud and v.hud_effects
+    local pre_bars = pre and v.bars_on
+    local pre_dt = pre and v.dt_on
     local r = rk < 1 and 1 or (rk > 7 and 7 or rk)
     local hit_to = 0                                 -- where a paying hit at rank r lands (0: none / not known)
     local tn = R.s and R.s.tune
@@ -902,12 +923,12 @@ local function image_wants(v, on)
     local short = IM.FREE_SHORT_S                    -- (step 3) per-rank / per-bar-count sets: freed 10 s after use
     for i = 1, 7 do
         local now_r = style and i == r
-        W(SET_R[i], now_r or (style and (i == r + 1 or i == r - 1 or i == hit_to)), now_r, 4, short)
-        W(SET_DIS[i], caution and i == r, true, 6, short)
-        W(SET_RANKUP[i], fx and i == r + 1, false, 8, short)
+        W(SET_R[i], now_r or (style and (i == r + 1 or i == r - 1 or i == hit_to)) or pre_hud, now_r, 4, short)
+        W(SET_DIS[i], (caution and i == r) or pre_hud, caution and i == r, 6, short)
+        W(SET_RANKUP[i], (fx and i == r + 1) or pre_fx, false, 8, short)
     end
-    W("style_fx", fx, false, 7)
-    W("style_halo_pink", fx and v.hud_caution_halo, false, 10)      -- drawn among the effects
+    W("style_fx", fx or pre_fx, false, 7)
+    W("style_halo_pink", (fx and v.hud_caution_halo) or (pre_fx and v.hud_caution_halo), false, 10)  -- drawn among the effects
     -- the bars: while Wilds' own bars would show (their game_shows), or ours still show / fade
     local bars = v.bars_on and ((binp.ok and binp.game_shows ~= false) or S.test.bars or (bst ~= nil and bst.view.visible))
     if not bars and v.party_bars_on then
@@ -916,15 +937,16 @@ local function image_wants(v, on)
             if (p.ok and p.shown) or (pst[i] ~= nil and pst[i].view.visible) then bars = true break end
         end
     end
-    W("bars", bars, true, 1)
-    W("bars_glass", bars and v.bars_glass, false, 10)
-    W("boss", v.boss_on and (fight or S.test.boss or (kst ~= nil and kst.view.visible)), true, 3)
+    W("bars", bars or pre_bars, bars, 1)             -- (0.2.3) urgent only by today's rule, never because of the preload
+    W("bars_glass", (bars and v.bars_glass) or (pre_bars and v.bars_glass), false, 10)
+    local boss = v.boss_on and (fight or S.test.boss or (kst ~= nil and kst.view.visible))
+    W("boss", boss or (pre and v.boss_on), boss, 3)
     -- the DT gauge while it shows; its effects from 2 bars on (preloaded before the 3-bar point) or while DT runs
     local dtg = v.dt_on and dtv.visible
     local g = dtv.gauge or 0
     local two = dtg and g >= 20
-    W("dt_gauge", dtg, true, 2)
-    W("dt_ready_break", two, false, 9)
+    W("dt_gauge", dtg or pre_dt, dtg, 2)
+    W("dt_ready_break", two or pre_dt, false, 9)
     -- (step 3) per bar count, the count hud_dt draws (HDT.possible_n / lightning_n). DT off, from 2 bars: the outline of
     -- the current count (urgent once drawn, from 3) and the next one (the gauge only fills while DT is off), and the strip a
     -- trigger would show: a trigger pays DT.COST (1.5 bars) first, so it is lightning_n(gauge - COST) at the trigger point
@@ -947,12 +969,12 @@ local function image_wants(v, on)
     local ready = two and g >= (DT and DT.NEED or 30.0)
     for n = 3, 10 do
         if DT_POS[n] then
-            W(DT_POS[n], n == pn or n == pn + 1 or n == pn + 2, n == pn, (n == pn + 2) and 9 or 5, short)
+            W(DT_POS[n], n == pn or n == pn + 1 or n == pn + 2 or pre_dt, n == pn, (n == pn + 2) and 9 or 5, short)
         end
     end
     for b = 1, 10 do
         if DT_LT[b] then
-            W(DT_LT[b], (ln > 0 and (b == ln or b == ln - 1)) or b == lt, b == ln or (ready and b == lt),
+            W(DT_LT[b], (ln > 0 and (b == ln or b == ln - 1)) or b == lt or pre_dt, b == ln or (ready and b == lt),
               (b == ln or b == lt) and 5 or 9, IM.FREE_STRIP_S)
         end
     end

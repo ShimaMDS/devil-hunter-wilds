@@ -480,9 +480,30 @@ local function poll_people()
     M.others = count
 end
 
+-- The current stage (0.2.3, 2026-12-16): app.MasterFieldManager:get_CurrentStageNumber(), measured in game 2026-12-16
+-- 23:28: the Grand Hub = 502 (get_CurrentStage returned enum 14 = app.FieldDef.STAGE.ST502). Used only to tell the hub
+-- (where the image manager stays lean) from everywhere else. A failing singleton / call (loading screens, title) keeps
+-- the previous values: never flips to "not hub" on a failure. Until the first good read (or if a game update breaks
+-- the call) in_hub is true: the lean side (0.2.2's VRAM behaviour plus the fight hold), never the 1.2 GB one.
+M.HUB_STAGES = { [502] = true }
+M.stage, M.in_hub = nil, true
+M.STAGE_POLL_S = 1.0
+local stage_t = -100.0
+local function poll_stage(t)
+    if t - stage_t < M.STAGE_POLL_S then return end
+    stage_t = t
+    local fm = sdk.get_managed_singleton("app.MasterFieldManager")
+    if not fm then return end
+    local n = try(fm.call, fm, "get_CurrentStageNumber")
+    if type(n) ~= "number" then return end
+    M.stage, M.in_hub = n, M.HUB_STAGES[n] == true
+end
+
 function M.poll(t)
     M.t = t
     frame_n = frame_n + 1
+    local oks, errs = pcall(poll_stage, t)
+    if not oks then warn_once("stage", "stage poll failed: " .. tostring(errs)) end
     local ok, err = pcall(poll_action)
     if not ok then warn_once("action", "action poll failed: " .. tostring(err)) end
     local okh, errh = pcall(poll_hp)

@@ -11,6 +11,7 @@ M.DEFAULTS = {
     penalty = "every_hit",   -- "every_hit" (DMC5: any damaging hit) | "knockdown_caught" (only knockdown / caught)
     hud_show = true, hud_x = 90.0, hud_y = 34.0, hud_scale = 1.0, hud_effects = true,
     hud_full_rate = true,          -- redraw the d2d HUD every frame (overrides the d2d plugin's Max Update Rate)
+    images_keep = true,            -- (0.2.3) HUD images never unloaded outside the Grand Hub, preloaded while calm there (quest or field); off = 0.2.2
     hud_caution_halo = false, -- DMC5's salmon warning pulse behind the letter (the user: too distracting, off by default)
     hud_fx_audio = true,     -- the HUD rings follow the game's own audio (needs DevilHunterWildsAudio.dll 1.1.0+)
     announcer = "dante",     -- "off" | "default" | "dante" | "nico" | "morrison"
@@ -668,6 +669,7 @@ function M.draw_body(S, ui)
     if head("Devil Trigger##dhw_dt") then M.draw_dt(S, ui and ui.dt); pop() end
     if head("HUD##dhw_hud") then
         row_check(S, "hud_full_rate", "Redraw the HUD every frame", "The d2d plugin redraws at most 60 times a second by default, so above 60 fps the HUD only moves every other frame. While this is on and the d2d plugin's Max Update Rate is still at its default of 60, Devil Hunter - Wilds lifts that limit. The limit is shared, so other d2d mods redraw every frame too, which costs a little performance. If you set the d2d plugin's Max Update Rate yourself (anything but 60), your value is used.")
+        row_check(S, "images_keep", "Keep HUD images loaded outside the hub", "During quests and out in the field, the style rank, bar and Devil Trigger images stay loaded, and they load in the background while you're not fighting, so fights don't stutter while images load. This uses up to about 1.2 GB of video memory outside the Grand Hub (the hub is unaffected). If you have an 8 GB graphics card and your fps drops in the field or in quests, untick it: images then load and unload as needed, which uses less video memory but can cause small stutters in fights.")
         if node("Style rank##dhw_rank") then draw_rank(S); pop() end
         if node("Health and stamina bars##dhw_bars") then M.draw_bars(S, ui); pop() end
         if node("Monster bar##dhw_boss") then M.draw_boss(S, ui); pop() end

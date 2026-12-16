@@ -1752,6 +1752,7 @@ case("image sets (0.2.2): the hub wants no rank-HUD art, a quest or a fight does
     local IM = require("DevilHunterWilds.images")
     stand_in_sets(IM)
     local S = R.settings
+    S.v.images_keep = false                         -- (0.2.3) the 0.2.2 cases read 0.2.2's behaviour: images_keep has its own cases
     local q0, b0 = game.in_quest, game.bgm.battle
     R.rules = nil                                   -- a fresh core: no rank left over from the cases above
     game.in_quest, game.bgm.battle = false, false
@@ -1940,12 +1941,222 @@ case("image sets (0.2.2 step 3): the DT outline and strip per bar count (now, ne
     step(9 * 60)
     check(IM.ready("style_r4") and IM.ready("style_r2"), "A and C 9 s after: still held")
     step(60 + 2)
+    -- (0.2.3) images_keep is off in the 0.2.2 cases (set in the first one), so this is still 0.2.2's behaviour
     check(not IM.ready("style_r4") and not IM.ready("style_r5") and not IM.ready("style_r2"), "10 s after: A, S, C freed")
     check(IM.ready("style_r7") and IM.ready("style_r3") and IM.ready("style_fx"), "the wanted ones stay")
+    -- (0.2.3) the same climb with images_keep on: in a quest nothing is freed; back in the hub the delays start
+    S.v.images_keep = true
+    hold_rank(4); step(2)
+    for _ = 1, 400 do step(1) end
+    check(IM.ready("style_r4") and IM.ready("style_r5") and IM.ready("style_r2"), "keep: A's sets loaded")
+    hold_rank(7); step(2)
+    step(10 * 60 + 2)
+    check(IM.ready("style_r4") and IM.ready("style_r5") and IM.ready("style_r2"), "keep: 10 s after, in a quest: held")
     hold_rank(0); game.in_quest = false; R.s.mp = 0.0
+    game.in_hub = true                              -- (0.2.3) "the hub" is stage 502 now, not "no quest": the delays start only there
+    step(1)                                         -- hold off: the delays start here
+    step(9 * 60)
+    check(IM.ready("style_r4"), "keep: back in the hub, 9 s: still held")
+    step(60 + 2)
+    check(not IM.ready("style_r4") and not IM.ready("style_r5") and not IM.ready("style_r2"), "keep: 10 s after the hold ended: A, S, C freed")
+    S.v.images_keep = false
+    game.in_hub = false
     step(math.ceil(IM.FREE_AFTER_S * 60) + 2)
     d2d.Image = nil
     game.in_quest = q0
+    step(2)
+end)
+
+-- 0.2.3 (2026-12-16, docs\spec-0.2.3-images.md)
+case("image sets (0.2.3): the preload in a quest's calm window, hold in a quest or a fight, no free at a quest start", function()
+    local IM = require("DevilHunterWilds.images")
+    stand_in_sets(IM)
+    local S = R.settings
+    local q0, b0 = game.in_quest, game.bgm.battle
+    local opts = { "hud_show", "hud_effects", "hud_caution_halo", "bars_on", "bars_glass", "boss_on", "dt_on" }
+    local o0 = {}
+    for _, k in ipairs(opts) do o0[k] = S.v[k] end
+    local function all_on() for _, k in ipairs(opts) do S.v[k] = true end end
+    local function snap()
+        local w, u = {}, {}
+        for _, n in ipairs(IMG_SETS) do w[n], u[n] = IM.wanted(n), IM.urgent(n) end
+        return w, u
+    end
+    R.rules = nil; step(1)
+    all_on(); S.v.images_keep = false
+    game.in_quest, game.bgm.battle = true, false
+    hold_rank(0); R.s.mp = 0.0; step(2)
+    local w_off, u_off = snap()
+    eq(wanted_ranks(IM, "style_r"), "12", "keep off: exactly 0.2.2's wants")
+    eq(wanted_ranks(IM, "style_rankup_r"), "2", "keep off: 0.2.2's landing art")
+    eq(IM.hold, false, "keep off: no hold, even in a quest (0.2.2)")
+    -- keep on: hold, and every set the settings draw in a fight is preloaded, none urgent because of it
+    S.v.images_keep = true; step(2)
+    eq(IM.hold, true, "keep on, in a quest: hold")
+    local w_on, u_on = snap()
+    for _, n in ipairs(IMG_SETS) do
+        eq(w_on[n], true, "preload: wanted: " .. n)
+        eq(u_on[n], u_off[n], "preload: urgency unchanged: " .. n)
+    end
+    check(IM.urgent("style_r1") and not IM.urgent("style_r2") and not IM.urgent("style_dis_r1"), "(only today's urgent ones)")
+    -- each setting takes its sets out of the preload
+    local function without(key, sets)
+        S.v[key] = false; step(2)
+        for _, n in ipairs(sets) do eq(IM.wanted(n), false, key .. " off: not preloaded: " .. n) end
+        check(IM.wanted("style_r7") or key == "hud_show", key .. " off: the rest still preloads")
+        S.v[key] = true
+    end
+    local rankup = {}
+    for r = 1, 7 do rankup[r] = "style_rankup_r" .. r end
+    rankup[#rankup + 1] = "style_fx"; rankup[#rankup + 1] = "style_halo_pink"
+    without("hud_effects", rankup)
+    without("bars_glass", { "bars_glass" })
+    without("boss_on", { "boss" })
+    without("hud_caution_halo", { "style_halo_pink" })
+    local dts = { "dt_gauge", "dt_ready_break" }
+    for n = 3, 10 do dts[#dts + 1] = dt_pos(n) end
+    for b = 1, 10 do dts[#dts + 1] = dt_lt(b) end
+    without("dt_on", dts)
+    S.v.bars_on = false; step(2)
+    eq(IM.wanted("bars"), false, "bars_on off: no bars"); eq(IM.wanted("bars_glass"), false, "nor their glass")
+    S.v.bars_on = true
+    S.v.hud_show = false; step(2)
+    eq(wanted_ranks(IM, "style_r") .. wanted_ranks(IM, "style_dis_r") .. wanted_ranks(IM, "style_rankup_r"), "", "hud_show off: no rank art")
+    eq(IM.wanted("style_fx"), false, "hud_show off: no style_fx")
+    S.v.hud_show = true
+    -- the HUD test is a fight, not a calm window
+    S.test.mode, S.test.rank = 1, 2; step(2)
+    eq(wanted_ranks(IM, "style_r"), "123", "HUD test: today's wants, no preload")
+    S.test.mode = 0; step(2)
+    -- a battle starts: the preload stops wanting, hold keeps what was loaded
+    local made = 0
+    d2d.Image = { new = function(p) made = made + 1; return { path = p } end }
+    for _ = 1, 600 do step(1) end                   -- the calm window: everything loads in the background
+    for _, n in ipairs(IMG_SETS) do check(IM.ready(n), "preloaded and loaded: " .. n) end
+    local frees = IM.frees
+    game.bgm.battle = true; hold_rank(3); step(2)
+    eq(wanted_ranks(IM, "style_r"), "1234", "battle: today's wants only (B: A, B, C, D)")
+    eq(IM.wanted("dt_lightning_n10"), false, "battle: the preload stops")
+    eq(IM.hold, true, "battle: hold")
+    step(60 * 120)
+    check(IM.ready("style_r7") and IM.ready(dt_pos(10)) and IM.ready("bars_glass"), "nothing is freed in the fight, however long")
+    eq(IM.frees, frees, "no free batch (no full GC)")
+    -- a quest that starts while battle music is on (a field quest): hold from before it, nothing preloads, no free
+    game.in_quest = false; step(2)
+    eq(IM.hold, true, "the fight before the quest: hold")
+    game.in_quest = true; step(2)
+    eq(IM.hold, true, "the quest starts in the fight: hold")
+    eq(wanted_ranks(IM, "style_r"), "1234", "no preload in a field quest")
+    step(60 * 120)
+    eq(IM.frees, frees, "no free at the quest start")
+    -- a quest at rank > 0 (no battle music): no preload either
+    game.bgm.battle = false; hold_rank(2); step(2)
+    eq(wanted_ranks(IM, "style_r"), "123", "rank > 0: no preload")
+    eq(IM.hold, true, "rank > 0: hold")
+    -- quest over, no fight, back in the hub ((0.2.3) set explicitly: "the hub" is stage 502): hold off, the sets go after their delays
+    hold_rank(0); game.in_quest = false; game.in_hub = true; R.s.mp = 0.0; step(2)
+    eq(IM.hold, false, "quest over, no fight: no hold")
+    step(math.ceil(IM.FREE_AFTER_S * 60) + 2)
+    check(not IM.ready("style_r7") and not IM.ready("style_fx") and not IM.ready("boss") and not IM.ready(dt_pos(10)),
+        "freed after their delays in the hub")
+    -- the mod disabled: no hold, nothing wanted (even in a quest)
+    game.in_quest = true; game.in_hub = false; step(2)
+    eq(IM.hold, true, "(a new quest: hold)")
+    S.v.enabled = false; step(2)
+    eq(IM.hold, false, "mod off: no hold")
+    for _, n in ipairs(IMG_SETS) do eq(IM.wanted(n), false, "mod off: " .. n .. " not wanted") end
+    S.v.enabled = true
+    d2d.Image = nil
+    for _, k in ipairs(opts) do S.v[k] = o0[k] end
+    S.v.images_keep = true
+    game.in_quest, game.bgm.battle = q0, b0
+    game.in_hub = false
+    step(2)
+end)
+
+-- 0.2.3 (2026-12-16): the stage and the field (docs\spec-0.2.3-images.md, part 2)
+case("game.lua (0.2.3): the stage is polled at most once a second; 502 = the hub; a failing call keeps the last values", function()
+    local stage, fails, calls = 502, false, 0
+    extra_singletons["app.MasterFieldManager"] = obj({ get_CurrentStageNumber = function()
+        calls = calls + 1
+        if fails then error("no stage") end
+        return stage
+    end })
+    now_t = now_t + 5.0; step(1)
+    eq(game.stage, 502, "stage read"); eq(game.in_hub, true, "502: the hub")
+    local c1 = calls
+    stage = 100; step(30)
+    eq(calls, c1, "polled at most once a second"); eq(game.stage, 502, "no new read within the second")
+    step(40)
+    eq(game.stage, 100, "another stage after a second"); eq(game.in_hub, false, "another number: not the hub")
+    eq(game.HUB_STAGES[502], true, "HUB_STAGES is a table")
+    stage = 502; step(61); eq(game.in_hub, true, "back in the hub")
+    fails = true; step(61)
+    eq(game.stage, 502, "a failing call keeps the stage"); eq(game.in_hub, true, "and in_hub")
+    fails = false; stage = 100; extra_singletons["app.MasterFieldManager"] = nil; step(61)
+    eq(game.stage, 502, "no singleton (loading): kept"); eq(game.in_hub, true, "in_hub kept")
+    extra_singletons["app.MasterFieldManager"] = obj({ get_CurrentStageNumber = function() return nil end })
+    step(61); eq(game.in_hub, true, "a nil answer: kept")
+    extra_singletons["app.MasterFieldManager"] = nil
+    game.stage, game.in_hub = nil, false
+end)
+
+case("image sets (0.2.3): lean only in the hub; away from it (field, camps, arena) hold + preload while calm, quest or not", function()
+    local IM = require("DevilHunterWilds.images")
+    stand_in_sets(IM)
+    local S = R.settings
+    local q0, b0 = game.in_quest, game.bgm.battle
+    local opts = { "hud_show", "hud_effects", "hud_caution_halo", "bars_on", "bars_glass", "boss_on", "dt_on" }
+    local o0 = {}
+    for _, k in ipairs(opts) do o0[k] = S.v[k]; S.v[k] = true end
+    S.v.images_keep = true
+    R.rules = nil; step(1)
+    game.in_quest, game.bgm.battle = false, false
+    hold_rank(0); R.s.mp = 0.0
+    -- the hub, calm, keep on: no preload, no hold, 0.2.2's wants
+    game.in_hub = true; step(2)
+    eq(IM.hold, false, "hub: no hold"); eq(IM.wanted("style_r7"), false, "hub: no preload")
+    eq(IM.wanted("boss"), false, "hub: no monster bar"); eq(wanted_ranks(IM, "style_r"), "", "hub: no rank art")
+    d2d.Image = { new = function(p) return { path = p } end }
+    -- the field, not in a quest, calm: preload and hold
+    game.in_hub = false; step(2)
+    eq(IM.hold, true, "field, calm: hold")
+    for _, n in ipairs(IMG_SETS) do eq(IM.wanted(n), true, "field, calm: preloaded: " .. n) end
+    check(not IM.urgent("style_r2") and not IM.urgent("boss"), "field: preload is never urgent")
+    for _ = 1, 600 do step(1) end
+    for _, n in ipairs(IMG_SETS) do check(IM.ready(n), "field: loaded: " .. n) end
+    local frees = IM.frees
+    -- a field fight starts: the preload stops, hold on, nothing freed
+    game.bgm.battle = true; hold_rank(3); step(2)
+    eq(wanted_ranks(IM, "style_r"), "1234", "field fight: today's wants only")
+    eq(IM.hold, true, "field fight: hold")
+    step(60 * 120)
+    check(IM.ready("style_r7") and IM.ready("boss") and IM.ready(dt_pos(10)), "field fight: nothing freed")
+    eq(IM.frees, frees, "field fight: no free batch")
+    -- the fight ends, still away from the hub: hold stays on, nothing freed even after the delays
+    game.bgm.battle = false; hold_rank(0); R.s.mp = 0.0; step(2)
+    eq(IM.hold, true, "field, fight over: still hold")
+    step(math.ceil(IM.FREE_AFTER_S * 60) + 2)
+    check(IM.ready("style_r7") and IM.ready("boss"), "field, fight over: nothing freed")
+    eq(IM.frees, frees, "field, fight over: no free batch")
+    -- back to the hub: hold off, frees after the delays counted from here
+    game.in_hub = true; step(2)
+    eq(IM.hold, false, "back in the hub: no hold")
+    step(9 * 60); check(IM.ready("style_r7"), "hub, 9 s: still there")
+    step(math.ceil(IM.FREE_AFTER_S * 60) + 2)
+    check(not IM.ready("style_r7") and not IM.ready("boss") and not IM.ready(dt_pos(10)), "hub: freed after the delays")
+    -- keep off: exactly 0.2.2 everywhere
+    S.v.images_keep = false
+    game.in_hub = false; step(2)
+    eq(IM.hold, false, "keep off, field: no hold"); eq(IM.wanted("style_r7"), false, "keep off, field: no preload")
+    eq(wanted_ranks(IM, "style_r"), "", "keep off, field, calm: nothing")
+    game.in_hub = true; step(2)
+    eq(IM.hold, false, "keep off, hub: no hold")
+    S.v.images_keep = true
+    d2d.Image = nil
+    for _, k in ipairs(opts) do S.v[k] = o0[k] end
+    game.in_quest, game.bgm.battle = q0, b0
+    game.in_hub = false
     step(2)
 end)
 

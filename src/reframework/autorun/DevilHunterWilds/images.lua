@@ -21,6 +21,8 @@
 --                               group in priority order (equal priority: registration order).
 --   M.get(name) / M.ready(name) / M.counts(name) / M.wanted(name)    handle table / every image loaded / loaded,
 --                               missing, empty / wanted now. M.urgent(name) / M.prio(name): as last wanted.
+--   M.set_hold(on)              (0.2.3) while on, M.step frees nothing (no drop, no GC) and every set's free delay is
+--                               restarted, so it counts from the step after hold ends. Loading is unchanged.
 --   M.reset()                   a d2d device reset (d2d re-runs the init callbacks): every handle dropped, sets reload.
 --
 -- Optional chains (a flipbook whose length is "as many frames as exist", e.g. the rank-up art): entries with the same
@@ -48,7 +50,11 @@ M.FREE_AFTER_S = 30.0      -- a set unwanted this long is freed; wanted again so
 -- made the worst fight moment. The per-rank and per-bar-count sets pass this shorter delay to M.want (its free_s).
 M.FREE_SHORT_S = 10.0
 M.FREE_STRIP_S = 4.0       -- (step 3) the DT lightning strips: DT drains a bar every 2 s, so 10 s held up to 7 strips
-M.clock = os.clock         -- (tests swap in a fake clock; os.clock is wall time on Windows)
+-- 0.2.3 (2026-12-16, measured: a fight moving up and down the ranks freed and decoded sets again and again, 13 % of the
+-- main thread's samples in WIC): while M.hold is true, M.step frees nothing. The main script holds in a quest or a fight.
+M.hold = false
+function M.set_hold(on) M.hold = on and true or false end
+M.clock = os.clock        -- (tests swap in a fake clock; os.clock is wall time on Windows)
 M.created = 0              -- d2d.Image.new calls so far (tests, diagnostics)
 M.frees = 0                -- free batches so far (each = one full GC)
 
@@ -223,9 +229,10 @@ end
 
 function M.step(now)
     local freed = false
+    local hold = M.hold
     for k = 1, #order do
         local S = order[k]
-        if S.want then
+        if S.want or hold then                   -- (0.2.3) hold: nothing is freed, the free delay starts when hold ends
             S.off_t = nil
         elseif S.next > 1 then                   -- holds (or held) something
             if S.off_t == nil then

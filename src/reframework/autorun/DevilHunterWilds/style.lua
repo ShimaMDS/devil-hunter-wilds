@@ -240,7 +240,8 @@ end
 function M.upgrade(s, move)
     local tune = s.tune
     local before, sb = rank_of(s.style, tune), s.style
-    local d = tune.hit_first_heavy - tune.hit_first_light
+    -- (0.2.4) a repeat got the repeat amount, so it gets the repeat difference (it paid more than a repeated named heavy)
+    local d = s.last_repeat and tune.hit_repeat_heavy - tune.hit_repeat_light or tune.hit_first_heavy - tune.hit_first_light
     if d ~= 0 then add_style(s, d) end
     s.last_heavy = true
     s.grace_left = tune_grace(s)

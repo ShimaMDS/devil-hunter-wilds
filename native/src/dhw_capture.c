@@ -632,9 +632,9 @@ static unsigned __stdcall capture_thread(void* arg) {
     IAudioCaptureClient_Release(cc);
     IAudioClient_Release(ac);
     CloseHandle(evt);
-    if (fatal) {
-        set_state(ST_FAILED, err);
-    }
+    /* 1.2.2: told to stop = off. A start that took over 5 s was given up by capture_start, then this thread still said
+     * "running" and left, so the HUD's rings stayed dead until Reset scripts. */
+    set_state(fatal ? ST_FAILED : ST_OFF, fatal ? err : "");
     InterlockedExchange(&g_thread_done, 1);
     CoUninitialize();
     return 0;

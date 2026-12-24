@@ -7,7 +7,7 @@
 --   DT off   per cell k: dt_frame, then a part-filled cell = dt_fill_sNN (NN = round(32 x fraction), 1..31: the whole cell
 --            in blue, brighter as it fills); a complete cell = the violet loop dt_fill_s32_FF (95 frames at 20 fps, the
 --            noise drifting). With 3+ complete cells: the outline dt_possible_NN (base) + its glint delta dt_possible_NN_FFF
---            (56 frames over 1.88 s, offsets in dt_possible_deltas.lua).
+--            (113 frames over 1.88 s, offsets in dt_possible_deltas.lua).
 --   ready    when the gauge rises through 3 bars (view.t_ready): the 3-cell outline shrinks onto the cells from 1.8x (7 frames
 --            at 60 fps), and DMC5's efd_03_Hud_008_00 flash + violet smoke (dt_ready_00..43, 60 fps) plays under the cells.
 --   DT on    a cell is drawn complete while the gauge is above its start (the cell being drained keeps the full violet look
@@ -71,7 +71,7 @@ local LEFT_U, MID_U = 18.9 - 41.33 * 1.7576 / 2, 122.4
 local fill = {}                               -- [1..31] part-filled steps
 local loop = {}                               -- [1..95] the complete cell
 local pos_base = {}                           -- [3..10]
-local pos_delta = {}                          -- [3..10][frame 1..56]
+local pos_delta = {}                          -- [3..10][frame 1..113]
 local ready = {}                              -- [1..44]
 local lightning = {}                          -- [bars 1..10][frame 1..32]
 local spark = {}                              -- [1..32]
@@ -178,7 +178,7 @@ M.HP_BASE_X, M.HP_BASE_Y = 70.0, 65.0          -- GUI020003's RootWindow on 16:9
 
 function M.place(cfg, sw, sh, a)
     if a and a.vw and a.vw > 0 and a.vh and a.vh > 0 then
-        local s = sh / a.vh
+        local s = math.min(sw / a.vw, sh / a.vh)   -- (0.2.4) the same mapping as the party bars; by height only before
         local ox = (sw - a.vw * s) * 0.5
         local oy = (sh - a.vh * s) * 0.5
         return ox + (cfg.dt_hud_x / 100 * 1920 + (a.dx or 0)) * s, oy + (cfg.dt_hud_y / 100 * 1080 + (a.dy or 0)) * s

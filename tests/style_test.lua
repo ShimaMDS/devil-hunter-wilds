@@ -32,6 +32,18 @@ local function run(frames, dt)
 end
 local function mv(key, heavy, use_gain) return { key = key, heavy = heavy or false, use_gain = use_gain or false } end
 
+-- ------------------------------------------------------------------ 0.2.4
+
+case("0.2.4: a repeated move that turns heavy pays what a repeated heavy move pays", function()
+    fresh()
+    style.hit(S, mv("a", true)); local s0 = S.style
+    style.hit(S, mv("a", true)); local named = S.style - s0
+    fresh()
+    style.hit(S, mv("a")); style.upgrade(S, mv("a")); s0 = S.style
+    style.hit(S, mv("a")); style.upgrade(S, mv("a"))
+    check(approx(S.style - s0, named), "repeat + upgrade = " .. (S.style - s0) .. ", want " .. named)
+end)
+
 -- ------------------------------------------------------------------ ranks
 
 case("ranks and floors", function()

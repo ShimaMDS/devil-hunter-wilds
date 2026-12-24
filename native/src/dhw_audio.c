@@ -418,6 +418,33 @@ static void dhw_limiter(void* user, float* out, ma_uint64 frames) {
     g_lim_min = lo;
 }
 
+/* 1.2.2: with no usable output device miniaudio falls back to its silent Null backend and reports success, so everything
+ * "played" unheard for the whole session, while DHW kept Wilds' own battle music muted. That backend now counts as a
+ * failed start, and a failed start is tried again (engine_up runs on every call) at most every DHW_RETRY_MS. */
+#define DHW_RETRY_MS 10000
+static ULONGLONG g_retry_at = 0;
+static char g_start_err[DHW_ERR_MAX] = "";
+static int g_force_null = 0;
+static ma_context g_test_ctx;
+void dhw_audio_test_force_null_backend(int on) {
+    if (g_force_null) {
+        ma_context_uninit(&g_test_ctx);
+        g_force_null = 0;
+    }
+    if (on) {
+        ma_backend b = ma_backend_null;
+        g_force_null = ma_context_init(&b, 1, NULL, &g_test_ctx) == MA_SUCCESS;
+    }
+    g_retry_at = 0;
+}
+
+static int start_failed(const char* why) {
+    snprintf(g_start_err, sizeof g_start_err, "audio engine failed to start: %s", why);
+    strcpy(g_err, g_start_err);
+    g_retry_at = GetTickCount64() + DHW_RETRY_MS;
+    return 0;
+}
+
 /* lock held (or single-threaded setup) */
 static int engine_up(int null_device) {
     ma_engine_config cfg;
@@ -425,7 +452,14 @@ static int engine_up(int null_device) {
     if (g_engine_ok) {
         return 1;
     }
+    if (!null_device && GetTickCount64() < g_retry_at) {
+        strcpy(g_err, g_start_err);
+        return 0;
+    }
     cfg = ma_engine_config_init();
+    if (g_force_null && !null_device) {
+        cfg.pContext = &g_test_ctx;
+    }
     cfg.onProcess = dhw_limiter;
     cfg.pProcessUserData = NULL;
     if (null_device) {
@@ -435,8 +469,14 @@ static int engine_up(int null_device) {
     }
     r = ma_engine_init(&cfg, &g_engine);
     if (r != MA_SUCCESS) {
-        snprintf(g_err, sizeof g_err, "audio engine failed to start: %s", ma_result_description(r));
-        return 0;
+        return start_failed(ma_result_description(r));
+    }
+    if (!null_device) {
+        ma_device* d = ma_engine_get_device(&g_engine);
+        if (d && d->pContext && d->pContext->backend == ma_backend_null) {
+            ma_engine_uninit(&g_engine);
+            return start_failed("no sound output device");
+        }
     }
     /* our Ogg backend goes in before any sound is loaded (the resource manager reads this on every decoder init) */
     if (g_engine.pResourceManager) {
@@ -772,6 +812,10 @@ static float clamp01(double v) { return (float)(v < 0 ? 0 : (v > 1 ? 1 : v)); }
    limiter (dhw_limiter) keeps the mixed sum below its ceiling */
 #define DHW_GAIN_MAX 4.0
 static float clamp_gain(double v) { return (float)(v < 0 ? 0 : (v > DHW_GAIN_MAX ? DHW_GAIN_MAX : v)); }
+/* 1.2.2: the music group's own cap. It carries volume x the track's makeup gain x its head room, up to x9.4 at volume 200;
+ * at 4, 17 of the 21 tracks stopped getting louder before 200 (Bury the Light above 85). The limiter catches the sum. */
+#define DHW_GROUP_GAIN_MAX 16.0
+static float clamp_group(double v) { return (float)(v < 0 ? 0 : (v > DHW_GROUP_GAIN_MAX ? DHW_GROUP_GAIN_MAX : v)); }
 
 static double clamp_secs(double s) { return s < 0 ? 0 : (s > 3600 ? 3600 : s); }
 
@@ -1065,6 +1109,15 @@ static int query(lua_State* L, int what) {
         FAILF(L, "name must be a string");
     }
     LOCK();
+    if (what == Q_LEN && g_engine_ok) { /* 1.2.3: a streamed sound's length too (its probe already knows it) */
+        int si = stream_index(name);
+        if (si >= 0) {
+            out = (double)g_streams[si]->length / (double)ma_engine_get_sample_rate(&g_engine);
+            UNLOCK();
+            lua_pushnumber(L, (lua_Number)out);
+            return 1;
+        }
+    }
     v = g_engine_ok ? need_voice(name) : NULL;
     if (!v) {
         UNLOCK();
@@ -1285,20 +1338,25 @@ static int l_load_stream(lua_State* L) {
     st->length = -1;
     st->nv = nv;
     /* Probe the file once, now, so a missing or undecodable file is reported here (and the length is known); the
-     * voices themselves are opened per play_at, asynchronously. */
+     * voices themselves are opened per play_at, asynchronously. 1.2.2: a plain decoder with the resource manager's settings,
+     * not a stream: opening a stream decodes about 2 s of audio, on the game's thread, only to throw it away. */
     {
-        static DmxSource probe; /* big: keep it off the stack (lock held, so one at a time) */
+        ma_decoder probe;
         ma_uint64 len = 0;
-        ma_result r = dmx_init(&probe, wpath, 0);
+        ma_decoder_config dc = ma_decoder_config_init(ma_format_f32, 0, ma_engine_get_sample_rate(&g_engine));
+        ma_result r;
+        dc.ppCustomBackendVTables = g_custom_backends;
+        dc.customBackendCount = 1;
+        r = ma_decoder_init_file_w(wpath, &dc, &probe);
         if (r != MA_SUCCESS) {
             free(st);
             snprintf(g_err, sizeof g_err, "cannot stream '%s' from '%s': %s", name, path, ma_result_description(r));
             UNLOCK();
             return fail(L);
         }
-        ma_data_source_get_length_in_pcm_frames(&probe.inner, &len);
+        ma_decoder_get_length_in_pcm_frames(&probe, &len);
         st->length = (long long)len;
-        dmx_uninit(&probe);
+        ma_decoder_uninit(&probe);
     }
     if (idx >= 0) { /* a plain sound of that name is replaced */
         voice_free(g_voices[idx]);
@@ -1576,7 +1634,7 @@ static int l_set_group_volume(lua_State* L) {
     LOCK();
     NEED_ENGINE_OR_FAIL(L);
     if (g_music_ok) {
-        ma_sound_group_set_volume(&g_music, clamp_gain(v));
+        ma_sound_group_set_volume(&g_music, clamp_group(v));
     }
     UNLOCK();
     return succeed(L);
@@ -1623,7 +1681,51 @@ static int l_set_output_gain(lua_State* L) {
     return succeed(L);
 }
 
+/* 1.2.3: list_files(dir) -> { name, ... } (UTF-8, files only, no subfolders, unsorted), or false + message when the folder
+ * can't be read. For the player's own songs: REFramework's fs.glob goes through the ANSI code page, so one file name outside
+ * it (Japanese on an English Windows) makes the whole call raise. Read-only; needs no audio engine. */
+static int l_list_files(lua_State* L) {
+    const char* dir;
+    wchar_t wdir[1024];
+    char name[MAX_PATH * 4];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    int n;
+    lua_Integer count = 0;
+    if (!get_str(L, 1, &dir)) {
+        FAILF(L, "list_files(dir): dir must be a string");
+    }
+    n = MultiByteToWideChar(CP_UTF8, 0, dir, -1, wdir, 1024 - 2);
+    if (n <= 1) {
+        FAILF(L, "list_files: the path is empty, not valid UTF-8 or too long");
+    }
+    n--; /* without the terminator */
+    if (wdir[n - 1] != L'/' && wdir[n - 1] != L'\\') {
+        wdir[n++] = L'\\';
+    }
+    wdir[n++] = L'*';
+    wdir[n] = 0;
+    h = FindFirstFileW(wdir, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        FAILF(L, "list_files: can't read the folder (Windows error %lu)", (unsigned long)GetLastError());
+    }
+    lua_newtable(L);
+    do {
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN)) {
+            continue;
+        }
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, fd.cFileName, -1, name, (int)sizeof name, NULL, NULL) <= 0) {
+            continue; /* a broken name: it could not be opened again either */
+        }
+        lua_pushstring(L, name);
+        lua_rawseti(L, -2, ++count);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return 1;
+}
+
 static const luaL_Reg k_funcs[] = {
+    { "list_files", l_list_files },
     { "limiter", l_limiter },
     { "set_output_gain", l_set_output_gain },
     { "load", l_load },

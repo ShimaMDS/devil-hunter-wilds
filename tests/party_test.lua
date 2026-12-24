@@ -387,6 +387,17 @@ case("draw: GUI position mapped at 2560 x 1440 (16:9) and at 3440 x 1440 (21:9),
     SW = 3440
     x, y = first_empty(PCFG)
     near(x, (3440 - 1920 * s) / 2 + 97 * s, "21:9: the 1920 x 1080 view is centred across the width"); near(y, 246.2 * s, "y unchanged")
+    -- (0.2.4) the view's own size decides: 16:10 with a 1920 x 1200 view, and with a letterboxed 1920 x 1080 one
+    local sw0, sh0 = SW, SH
+    SW, SH = 1280, 800
+    inps[1].vw, inps[1].vh = 1920, 1200
+    x, y = first_empty(PCFG)
+    near(x, 97 * 1280 / 1920, "16:10, tall view: x"); near(y, 246.2 * 1280 / 1920, "16:10, tall view: y")
+    inps[1].vw, inps[1].vh = 1920, 1080
+    x, y = first_empty(PCFG)
+    near(x, 97 * 1280 / 1920, "16:10, letterboxed: x"); near(y, 40 + 246.2 * 1280 / 1920, "16:10, letterboxed: 40 px lower")
+    inps[1].vw, inps[1].vh = nil, nil
+    SW, SH = sw0, sh0
     SW = 2560
     x, y = first_empty({ party_bars_scale = 0.3, party_bars_dx = 10, party_bars_dy = -20 })
     near(x, 107 * s, "dx moves by GUI units"); near(y, (246.2 - 20) * s, "dy moves by GUI units")

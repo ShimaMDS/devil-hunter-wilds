@@ -558,6 +558,17 @@ case("announcer: loads the chosen set with the data path, volume 0..128", functi
     check(fa.loaded["dhw/dante/rank_B_1.ogg"] == nil, "old set unloaded"); eq(a.nloaded, 3, "nico loaded")
     announcer.configure(a, "off", 50, true)
     eq(a.nloaded, 0, "off unloads")
+    -- (0.2.4) no sound device yet: tried again after RETRY_S, not every frame
+    local clock0, now, tries, up = os.clock, 1000.0, 0, false
+    os.clock = function() return now end
+    a.load = function() tries = tries + 1; return up end
+    announcer.configure(a, "nico", 50, true); local first = tries
+    check(first > 0 and a.nloaded == 0, "nothing loads")
+    for _ = 1, 100 do now = now + 0.01; announcer.configure(a, "nico", 50, true) end
+    eq(tries, first, "not every frame")
+    up = true; now = now + announcer.RETRY_S; announcer.configure(a, "nico", 50, true)
+    eq(a.nloaded, 3, "the device is there: loaded")
+    os.clock = clock0
 end)
 
 case("announcer: rank-up voices, drop lines per rank, one sound at a time, no retry of a failing set", function()
@@ -575,7 +586,7 @@ case("announcer: rank-up voices, drop lines per rank, one sound at a time, no re
         announcer.on_event(a, { type = "rank_down", from = from, to = 3, cause = "hit" })
         check(a.last and a.last:find("^dante/drop_%d"), "a Dante drop line at rank " .. from)
     end
-    do   -- every line can come at every rank
+    do   -- every line can come at every rank, drop_5 / 6 too (DMC5 never plays those two; kept on purpose, 2026-12-23)
         local seen, r = {}, a.rand
         local k = 0
         a.rand = function(n) k = k % n + 1; return k end
@@ -941,6 +952,8 @@ case("main: loads, hooks both hit events, builds the DMC5 core by default", func
     eq(hud_inits, 1, "hud init called from the d2d init")
     step(5)
     eq(game.weapon_key(3), "LS", "weapon keys")
+    eq(R.settings.v.music_on, false, "music is off by default")
+    check(hooks["executeBattleAction"], "Wilds' battle state is followed all the same (0.2.4)")
 end)
 
 case("main: hits from AI support hunters, non-monster hits and MV 0 do not score", function()
@@ -1443,6 +1456,7 @@ case("game: Wilds' battle music: hook START / END, mute with Wilds' own END acti
     -- missed START (feature switched on mid-fight): the IsBattle poll finds it
     is_battle = true
     b.poll_n = 0
+    game.track_battle()   -- (0.2.4) polled with every game.poll, not by music_battle
     eq(game.music_battle(), "pre", "poll: engage")
     game.battle_music_silence(true)
     eq(ran[4], "end_battle", "and mutes")
@@ -1642,10 +1656,8 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     local mp = R.s.mp
     -- after 0.2.1: a cart doesn't re-engage the music at once (it restarted from the intro during the cart animation);
     -- it remembers the cart, and the music may come back once the hunter is alive again and CART_REENGAGE_S have passed
-    game.bgm.reported = "combat"
     act(9, 1, "app.PlayerCommonAction.cDieFront"); step(2)
     check(not R.dt.on, "cart ends DT"); eq(R.dt.last_end, "cart", "cause cart")
-    eq(game.bgm.reported, "combat", "cart: no re-engage during the cart")
     check(game.bgm.cart_t ~= nil, "cart: remembered for the re-engage check")
     check(R.s.mp > 0, "the gauge is kept through a cart"); act(3, 9, "app.Wp03Action.cSlash1"); step(2)
     step(240)   -- alive again and past CART_REENGAGE_S (music off here: nothing to re-engage)
@@ -1689,9 +1701,9 @@ case("main: Devil Trigger: key press, gauge cost and drain, sounds, ends on cart
     eq(game.stats.hits, hits0, "mod off: the hit hook returns at once"); eq(game.stats.taken, taken0, "mod off: the damage hook too")
     S.v.enabled = true; step(2)
     eq(game.active, true, "mod back on: hooks active")
-    -- hud_show off hides the gauge; the HUD callbacks draw it only while visible
+    -- (0.2.4) hud_show off hides the rank letter only; the HUD callbacks draw the gauge while it is visible
     S.v.hud_show = false; step(2)
-    eq(R.dt_view.visible, false, "hud_show off: no gauge")
+    eq(R.dt_view.visible, true, "hud_show off: the gauge stays")
     S.v.hud_show = true; step(2)
     check(R.dt_view.visible, "back"); check(FHD.draws > 0, "the drawing module was called"); eq(FHD.view, R.dt_view, "with the view")
     -- no master hunter (title screen, 2026-12-15 in game): no gauge
@@ -2158,6 +2170,204 @@ case("image sets (0.2.3): lean only in the hub; away from it (field, camps, aren
     game.in_quest, game.bgm.battle = q0, b0
     game.in_hub = false
     step(2)
+end)
+
+-- ================================================================== 0.2.4: bugs found by the 2026-12-22 review
+-- These drive Wilds' battle state through the real hook, never by setting game.bgm.battle: a hand-set flag hid the first one.
+
+local wilds = { battle = false, ran = {} }
+do
+    local function action(name, state)
+        return obj({ _StateGroupId = game.BGM_GROUP, _StateId = state, execute = function() wilds.ran[#wilds.ran + 1] = name end })
+    end
+    local function list(items) return obj({ get_elements = function() return items end }) end
+    local function arr(items) return obj({ _ActionList = list(items) }) end
+    wilds.bm = obj({ get_IsBattle = function() return wilds.battle end,
+        _BattleActionListData = obj({ _BattleActionList = list({
+            arr({ action("wilds_on", game.BGM_BATTLE) }), arr({ action("wilds_muted", game.BGM_SILENCE) }) }) }) })
+end
+function wilds.start() wilds.battle = true; hooks["executeBattleAction"]({ nil, wilds.bm, game.BGM_START }) end
+function wilds.stop() wilds.battle = false; hooks["executeBattleAction"]({ nil, wilds.bm, game.BGM_END }) end
+function wilds.last() return wilds.ran[#wilds.ran] end
+-- a calm field, nothing running, music as asked; then the caller starts what it needs
+local function calm(music_on)
+    extra_singletons["app.SoundMusicManager"] = obj({ get_BattleMusic = function() return wilds.bm end })
+    game.bgm.bm, game.bgm.act = nil, {}
+    playing, endshow, wilds.battle = false, false, false
+    R.settings.v.enabled, R.settings.v.music_on = true, music_on
+    game.in_hub = false
+    act(3, 1, "app.Wp03Action.cSlash1")
+    wilds.stop(); step(60 * 20)
+    R.core.reset(R.s); score.reset(R.sc)
+end
+local function climb(r) while R.core.view(R.s).rank < r do new_move_hit(80) end end
+local fake_player = {
+    time = function() return now_t end, load_stream = function() return true end, unload = function() return true end,
+    play_at = function() return 1 end, stop_at = function() return true end,
+    set_voice_volume = function() return true end, set_group_volume = function() end,
+}
+
+case("0.2.4: a quest starting mid-fight keeps the rank with the music off too (the default), and Devil Trigger", function()
+    local S = R.settings
+    local key = false
+    reframework = { is_key_down = function(_, vk) return key and vk == 0x41 end, is_drawing_ui = function() return false end }
+    S.v.dt_on, S.v.dt_key, S.v.dt_pad_combo = true, 0x41, 0
+    for _, on in ipairs({ false, true }) do
+        calm(on)
+        wilds.start(); step(40)
+        climb(3)
+        R.s.mp = 100.0; step(1); key = true; step(1); key = false; step(3)
+        check(R.dt.on, "Devil Trigger on")
+        playing = true; step(16)
+        check(R.core.view(R.s).rank >= 3, "rank kept, music " .. tostring(on))
+        check(R.dt.on, "Devil Trigger kept, music " .. tostring(on) .. " (ended by " .. tostring(R.dt.last_end) .. ")")
+        endshow = true; step(16)
+        check(not R.dt.on, "the quest's end still ends it"); eq(R.core.view(R.s).rank, 0, "and resets the rank")
+    end
+    reframework, S.v.dt_key = nil, 0
+    calm(false)
+end)
+
+case("0.2.4: Turbo keeps the game's own base over every quest edge and over frames without a hunter", function()
+    local v = R.settings.v
+    calm(false)
+    v.turbo, v.turbo_factor = false, 1.2; step(2); speed = 1.0
+    v.turbo = true; step(3)
+    eq(speed, 1.2, "Turbo on")
+    playing = true; step(20); eq(speed, 1.2, "quest start")
+    endshow = true; step(20); eq(speed, 1.2, "end screen")
+    playing, endshow = false, false; step(20); eq(speed, 1.2, "quest over")
+    local gc = master_info.get_Character
+    master_info.get_Character = function() return nil end
+    step(200)
+    master_info.get_Character = gc
+    step(200); eq(speed, 1.2, "the same hunter back after a gap")
+    v.turbo = false; step(3); eq(speed, 1.0, "off: the game's own speed")
+end)
+
+case("0.2.4: the fight's music comes back after Stop on the Music test and after the mod is switched off and on", function()
+    local mu = require("DevilHunterWilds.music")
+    local keep = dhw_audio
+    dhw_audio = fake_player
+    R.music.avail = nil
+    calm(true)
+    wilds.start(); new_move_hit(80); step(300)
+    eq(R.music.state, "combat", "a fight with music"); eq(wilds.last(), "wilds_muted", "Wilds' own is muted")
+    mu.test_start(R.music); step(60)
+    mu.test_stop(R.music); step(60 * 30)
+    check(R.music.state == "pre" or R.music.state == "combat", "music again after Stop (state " .. R.music.state .. ")")
+    R.settings.v.enabled = false; step(180)
+    eq(R.music.state, "off", "mod off: ours stops"); eq(wilds.last(), "wilds_on", "and Wilds' plays")
+    R.settings.v.enabled = true; step(600)
+    eq(R.music.state, "combat", "mod on again: our music is back"); eq(wilds.last(), "wilds_muted", "Wilds' muted again")
+    -- a cart mid-fight: silence during it, back once the hunter is on their feet and CART_REENGAGE_S have passed
+    act(9, 1, "app.PlayerCommonAction.cDieFront"); step(240)
+    eq(R.music.state, "off", "carted: silent, also after 4 s on the ground")
+    act(3, 9, "app.Wp03Action.cSlash1"); step(60)
+    check(R.music.state == "pre" or R.music.state == "combat", "on their feet again: the music is back")
+    -- the test started in the hub, a fight begins, then Stop
+    calm(true)
+    mu.test_start(R.music); step(30)
+    wilds.start(); new_move_hit(80); step(60)
+    mu.test_stop(R.music); step(60 * 30)
+    check(R.music.state == "pre" or R.music.state == "combat", "a fight that began during the test gets its music")
+    calm(false); step(600)
+    dhw_audio, R.music.avail = keep, nil
+end)
+
+case("0.2.4: Stop and Stop now only end the Music test: a fight's own music plays on; Stop now on a test gives it back", function()
+    local st = require("DevilHunterWilds.settings")
+    local keep, draw, ui = dhw_audio, st.draw_window, nil
+    dhw_audio, R.music.avail = fake_player, nil
+    st.draw_window = function(_, u) ui = u end
+    R.settings.win_open = true; step(2)
+    st.draw_window, R.settings.win_open = draw, false
+    local mu = ui.music
+    calm(true)
+    check(not mu.testing(), "no test yet")
+    wilds.start(); new_move_hit(80); step(300)
+    eq(R.music.state, "combat", "a fight with music")
+    mu.stop(); step(10); eq(R.music.state, "combat", "Stop without a test")
+    mu.stop_now(); step(10); eq(R.music.state, "combat", "Stop now without a test: it silenced the rest of the fight")
+    mu.start(); step(60); check(mu.testing(), "testing: the buttons show")
+    mu.stop_now(); step(120)
+    check(R.music.state == "pre" or R.music.state == "combat", "after Stop now on the test the fight's music is back")
+    check(not mu.testing(), "and the test is over")
+    mu.start(); step(60); mu.stop(); step(10); check(mu.testing(), "the test's fade out can still be cut")
+    mu.stop_now(); step(120)
+    check(R.music.state == "pre" or R.music.state == "combat", "Stop, then Stop now: back too")
+    calm(false); step(600)
+    dhw_audio, R.music.avail = keep, nil
+end)
+
+case("0.2.4: Silver Bullet's phase starts over with a new field fight, and is kept inside a quest", function()
+    local mu, KG = require("DevilHunterWilds.music"), require("DevilHunterWilds.boss_game")
+    local keep, read, failed, set0 = dhw_audio, KG.read, KG.failed, mu.set_phase
+    dhw_audio, R.music.avail = fake_player, nil
+    local phase
+    mu.set_phase = function(P, p) phase = p; return set0(P, p) end
+    local mon = { ok = true, id = 1, hp = 20.0, hp_max = 100.0, angry = false, dead = false, name = "first" }
+    KG.failed, KG.read = false, function(k) for a, b in pairs(mon) do k[a] = b end end
+    calm(true)
+    wilds.start(); new_move_hit(80); step(60)
+    eq(phase, 2, "the first monster at 20 %: rush")
+    wilds.stop(); mon.ok = false; step(60 * 60)
+    mon.ok, mon.id, mon.hp, mon.name = true, 2, 100.0, "second"
+    wilds.start(); new_move_hit(80); step(60)
+    eq(phase, 0, "a fresh monster a minute later: the opening")
+    mon.angry = true; step(2); eq(phase, 1, "enraged")
+    playing = true; step(20); mon.angry = false
+    wilds.stop(); step(60 * 20); wilds.start(); new_move_hit(80); step(60)
+    eq(phase, 1, "the same quest's next engage keeps the highest phase")
+    mu.set_phase, KG.read, KG.failed = set0, read, failed
+    calm(false); step(600)
+    dhw_audio, R.music.avail = keep, nil
+end)
+
+case("0.2.4: image preload: calm ends with Wilds' battle (music off), rank art before DT outlines, party bars alone preload the bars", function()
+    local IM = require("DevilHunterWilds.images")
+    local S = R.settings
+    stand_in_sets(IM)
+    local prio, want0 = {}, IM.want
+    IM.want = function(n, on, urgent, p, ...) prio[n] = p; return want0(n, on, urgent, p, ...) end
+    local b0, p0 = S.v.bars_on, S.v.party_bars_on
+    S.v.images_keep, S.v.dt_on, S.v.hud_show, S.v.hud_effects = true, true, true, true
+    calm(false)
+    game.stage, game.in_hub = nil, false
+    R.s.mp = 0.0; step(2)
+    check(IM.wanted("style_dis_r7") and IM.wanted(dt_pos(10)), "calm: preloads")
+    for n = 3, 10 do check(prio[dt_pos(n)] > prio["style_rankup_r7"], "outline " .. n .. " loads after the rank art") end
+    wilds.start(); step(40)
+    eq(R.core.view(R.s).rank, 0, "no rank yet")
+    check(not IM.wanted("style_dis_r7"), "a fight with the music off: no preload")
+    calm(false)
+    S.v.bars_on, S.v.party_bars_on = false, true; step(2)
+    check(IM.wanted("bars"), "party bars only: the bar art preloads"); check(not IM.wanted("bars_glass"), "but not the glass")
+    S.v.party_bars_on = false; step(2)
+    S.v.bars_on, S.v.party_bars_on = b0, p0
+    IM.want = want0
+    step(2)
+end)
+
+case("0.2.4: no Devil Trigger while carted; a pending settings change is saved on a script reset", function()
+    local S = R.settings
+    local key = false
+    reframework = { is_key_down = function(_, vk) return key and vk == 0x41 end, is_drawing_ui = function() return false end }
+    calm(false)
+    S.v.dt_on, S.v.dt_key = true, 0x41
+    R.s.mp = 100.0
+    act(9, 1, "app.PlayerCommonAction.cDieFront"); step(3)
+    local mp = R.s.mp
+    key = true; step(1); key = false; step(2)
+    check(not R.dt.on, "carted: nothing"); eq(R.s.mp, mp, "and no gauge spent")
+    act(3, 9, "app.Wp03Action.cSlash1"); step(3)
+    key = true; step(1); key = false; step(1)
+    check(R.dt.on, "on their feet again: on")
+    reframework = nil
+    saved_settings = nil
+    S.v.volume = 55; settings.touch(S)
+    for _, f in ipairs(reset_fns) do f() end
+    check(saved_settings and saved_settings.volume == 55, "saved at once")
 end)
 
 print(("glue_test: %d cases ok"):format(cases))

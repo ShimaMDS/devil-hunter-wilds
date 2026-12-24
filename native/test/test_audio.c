@@ -143,7 +143,7 @@ static const char* k_capture_lua =
     "  assert(st2:sub(1, 8) == 'failed: ' and type(e2) == 'string', st2)\n"
     "  print('  capture: real activation failed gracefully: ' .. e2)\n"
     "end\n"
-    "assert(dhw_audio.version():find('1.2.1', 1, true), 'version 1.2.1: ' .. dhw_audio.version())\n";
+    "assert(dhw_audio.version():find('1.2.3', 1, true), 'version 1.2.3: ' .. dhw_audio.version())\n";
 
 static int l_feed_silence(lua_State* L) {
     static float z[4800 * 2];
@@ -246,6 +246,18 @@ int main(int argc, char** argv) {
     lua_close(L);
     if (run_capture_tests() != 0) {
         dhw_audio_shutdown();
+        return 1;
+    }
+    dhw_audio_shutdown();
+    /* 1.2.2: only the silent Null backend can be opened = no device: a failed start, tried again later, never "playing" */
+    dhw_audio_test_force_null_backend(1);
+    if (dhw_audio_init(0) != 0 || dhw_audio_init(0) != 0) {
+        fprintf(stderr, "FAIL: the Null backend counted as a sound device\n");
+        return 1;
+    }
+    dhw_audio_test_force_null_backend(0);
+    if (dhw_audio_init(1) != 1) {
+        fprintf(stderr, "FAIL: no start after a failed one\n");
         return 1;
     }
     dhw_audio_shutdown();

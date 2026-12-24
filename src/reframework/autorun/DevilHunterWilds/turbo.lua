@@ -26,11 +26,13 @@ local function write(t, hunter, base, factor)
 end
 
 local function step(t, hunter, enabled, factor)
-    local addr = hunter and hunter:get_address() or nil
+    -- no hunter this frame (loading, a quest edge): keep the base. Forgetting it made the same hunter's next frame take
+    -- our own 1.2 for the game's base: 1.2, 1.44, 1.73 ... at every quest edge (0.2.1 to 0.2.3)
+    if not hunter then return end
+    local addr = hunter:get_address()
     if addr ~= t.addr then  -- another hunter object (respawn, new area): forget the old base, nothing to restore
         t.addr, t.base, t.written, t.active = addr, nil, nil, false
     end
-    if not hunter then return end
     if not enabled then
         if t.active then restore(t, hunter) end
         return

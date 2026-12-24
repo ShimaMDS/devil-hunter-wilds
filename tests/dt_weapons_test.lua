@@ -741,6 +741,20 @@ do
     check(grown < 40, ("no allocation per frame (grew %.1f KB over 2000 frames)"):format(grown))
 end
 
+-- ---------------------------------------------------------------- 0.2.4: a second weapon of the same type starts clean
+do
+    local h = hunter_of(stamina(100, 100))
+    local s = DW.new()
+    local first = mk("app.cHunterWp07Handling", {}, nil, 71)
+    frame(s, h, first, 7, true)
+    s.w[7].peak, s.w[7].last = 1.5, 0.9            -- what the first Gunlance left behind
+    frame(s, h, first, 7, true)
+    local kept = s.w[7].peak
+    s.w[7].peak, s.w[7].last = 1.5, 0.9
+    frame(s, h, mk("app.cHunterWp07Handling", {}, nil, 72), 7, true)
+    check(kept == 1.5 and s.w[7].peak ~= 1.5, "same type, other weapon: the first one's peak is forgotten")
+end
+
 -- ---------------------------------------------------------------- unguardable attacks: Perfect Guard only in DT
 do
     local function obj(fullname, f, m, addr)
@@ -794,6 +808,15 @@ do
     check(sgt == 0 and di.f._GuardReaction == 3, "a normal attack is left alone")
     ad, di, sgt = run(3, perfect, false)
     check(sgt == 3 and di.f._GuardReaction == 0, "DT off: nothing changes")
+    do  -- (0.2.4) an error half way: the attack still gets its own values back
+        s.gate.pg_addr = 77
+        local a1, hi, d1 = hit(3)
+        d1.get_field = function() error("layout changed") end
+        local st = {}
+        check(not pcall(DW.ug_pre, s, { nil, sd, hi, d1 }, st) and a1.f._GuardType == 0, "an error after the change")
+        DW.ug_restore(st)
+        check(a1.f._GuardType == 3 and a1.f._IsTechGuardBreak == true and st.dhw_ug == nil, "restored after it")
+    end
     act_name = "cIdle"
     ad, di, sgt = run(3, perfect, true)
     check(sgt == 3, "not guarding: nothing changes")

@@ -105,6 +105,7 @@ local function load_file(a, path)
     return nil
 end
 
+M.RETRY_S = 15.0
 -- Apply the settings (call each frame cheaply or when they change: it does nothing unless something changed).
 function M.configure(a, name, volume, drop_lines)
     a.drop_lines = drop_lines ~= false
@@ -112,8 +113,9 @@ function M.configure(a, name, volume, drop_lines)
         a.volume = volume
         if a.vol then for n in pairs(a.loaded) do pcall(a.vol, n, backend_vol(a, volume)) end end
     end
-    if name == a.tried then return end  -- once per choice, also when loading failed (no retry every frame)
-    a.tried, a.name = name, name
+    -- once per choice; when nothing could be loaded (0.2.4: no sound device yet), again every RETRY_S
+    if name == a.tried and not (a.retry_t and os.clock() >= a.retry_t) then return end
+    a.tried, a.name, a.retry_t = name, name, nil
     unload_all(a)
     if name == "off" then return end
     if not a.data and not M.load_manifest(a) then return end
@@ -125,6 +127,7 @@ function M.configure(a, name, volume, drop_lines)
     for i = 1, #(set.drop or {}) do load_file(a, set.drop[i]) end
     if a.nloaded == 0 then
         a.err = "no sound could be loaded for " .. name .. (a.load_err and (": " .. tostring(a.load_err)) or "")
+        a.retry_t = os.clock() + M.RETRY_S
     else
         a.err = ""
     end

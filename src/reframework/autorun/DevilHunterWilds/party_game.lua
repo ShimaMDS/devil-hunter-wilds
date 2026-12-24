@@ -69,7 +69,7 @@ local SM, SMT, GUI_T
 local frame_n = 0
 local scene_addr = nil
 local next_resolve = 0
-local G = { go = nil, comp = nil, all = nil }          -- GUI020011's GameObject, behaviour and PNL_All
+local G = { go = nil, comp = nil, all = nil, vw = 1920, vh = 1080 }   -- GUI020011's GameObject, behaviour, PNL_All, view size
 local rowc = {}                                        -- per row: cached controls (rebuilt when the row's object changes)
 for i = 1, MAX_ROWS do rowc[i] = { addr = nil, parent = nil, set = nil, hp = nil, kids = {}, nk = 0, built = -1000, is_forced = false } end
 local row_ok = { false, false, false, false }
@@ -94,6 +94,10 @@ local function resolve()
     local view = gui and gui:call("get_View")
     local root = view and (try(view.call, view, "get_RootWindow") or child_named(view, "RootWindow") or view)
     G.all = root and child_named(root, "PNL_All") or nil
+    -- (0.2.4) the units the row positions are in: 1920 x 1080 on 16:9 screens, other shapes can differ
+    local size = view and try(view.call, view, "get_ScreenSize")
+    local vw, vh = size and num(try(function() return size.w end)), size and num(try(function() return size.h end))
+    if vw and vh and vw > 0 and vh > 0 then G.vw, G.vh = vw, vh else G.vw, G.vh = 1920, 1080 end
     return true
 end
 
@@ -134,7 +138,7 @@ local function read_row(row, e, rc, i, drawself)
     -- the full max (with any max-health loss) = 100, i.e. a cell is a tenth of it; a max-health loss shows as dim cells
     local f = 100 / (mx + lost)
     row.hp, row.red, row.max, row.max_nom = hp * f, (red or hp) * f, mx * f, 100.0
-    row.x, row.y = x, y
+    row.x, row.y, row.vw, row.vh = x, y, G.vw, G.vh
     row.key = addr_of(e:get_field("_HunterCharacter")) or 0
     -- Wilds collapses a member's gauge to a small dot unless it's "open" (always in the hub, and when nothing happens;
     -- seen 2026-12-14: hub palico both false, quest support hunter _IsOpenGaugeEx true): ours shows only while open

@@ -255,6 +255,162 @@ case("library: scan finds the known ids, sorted in the known order; glob results
     eq(env2.P.lib.list[1].id, "nero", "known order first")
 end)
 
+-- ------------------------------------------------------------------ 0.2.4: the player's own songs
+
+local JP = utf8.char(0x6B8B, 0x9177) .. ".mp3"
+local function own_env(files, opts)
+    opts = opts or {}
+    local env = new_env({ load_json = opts.load_json or function() return nil end, theme = opts.theme or "random" })
+    env.files = files
+    env.api.list_files = function(dir) env.dir = dir; if not env.files then return false, "no folder" end return env.files end
+    env.api.length = function(name) return (opts.len and opts.len[env.api.loaded[name]:match("[^/]+$")]) or 30.0 end
+    music.scan_all(env.P)
+    return env
+end
+
+case("own songs: listed after DMC5's tracks with ids the settings keep; other files are left out", function()
+    local settings = require("DevilHunterWilds.settings")
+    local env = own_env({ "b.mp3", "Song.FLAC", "READ ME.txt", "Song.mp3", JP, "x.m4a", "noext", "a ## b.ogg" },
+        { load_json = function(rel) return rel:find("music/nero/", 1, true) and { title = "N", nodes = {}, states = {} } or nil end })
+    local L = env.P.lib.list
+    eq(env.dir, "reframework/my_music", "the folder"); eq(env.P.own.count, 5, "five songs"); eq(env.P.own.skipped, 1, "the m4a is counted")
+    eq(#L, 6, "and Nero"); eq(L[1].id, "nero", "DMC5 first")
+    local pool, labels = {}, {}
+    for i = 2, #L do
+        check(L[i].own, "own"); check(not labels[L[i].label], "labels differ: " .. L[i].label); labels[L[i].label] = true
+        check(not L[i].label:find("##", 1, true), "no imgui id marker in a label"); pool[#pool + 1] = L[i].id
+    end
+    local v = settings.sanitize({ music_theme = pool[1], music_random_pool = pool })
+    eq(v.music_theme, pool[1], "saved as the theme"); eq(#v.music_random_pool, 5, "saved in the pool")
+    eq(#music.missing_themes(env.P), 4, "with DMC5 tracks the missing-theme hint stays")
+    eq(#music.missing_themes(own_env({ "b.mp3" }).P), 0, "only own songs: no hint about DMC5")
+end)
+
+case("own songs: starts with the fight, loops end to start with no gap at any rank, fades out over 5.3 s, stream released", function()
+    local env = own_env({ JP })
+    check(music.can_play(env.P), "one own song is enough to play")
+    env.events = { { 0.0, "pre", 0, 0.0 }, { 4.0, "combat", 0, 0.0 }, { 20.0, nil, 5, 0.5 }, { 50.0, nil, 2, 0.5 }, { 70.0, "outro" } }
+    run_until(env, 69.0)
+    local h = env.api.handles
+    eq(env.api.nh, 3, "three passes in 69 s, no restart at combat or at a rank change")
+    near(h[2].t - h[1].t, 30, 1e-6, "second pass on the first one's end"); near(h[3].t - h[2].t, 30, 1e-6, "third")
+    eq(h[1].off, 0.0, "from the start of the file"); near(h[1].vol, 10 ^ (music.OWN_DB / 20), 1e-9, "brought down to the DMC5 level")
+    local name = "dhw_music/" .. music.own_id(JP) .. "/song"
+    eq(env.api.loaded[name], "reframework/my_music/" .. JP, "path"); eq(#env.api.load_log[name], 1, "loaded once")
+    run_until(env, 80.0)
+    near(h[3].stop, 70 + music.LEAD + 5.3, 0.05, "faded out"); near(h[3].stop_fade, 5.3, 0.05, "over 5.3 s")
+    eq(env.P.T, nil, "finished"); eq(env.P.nstreams, 0, "no stream left"); eq(env.api.loaded[name], nil, "unloaded")
+    music.set_battle(env.P, "pre"); run_until(env, 82.0)
+    eq(env.api.nh, 4, "the next fight plays it again"); eq(#env.api.load_log[name], 2, "loaded again")
+    music.end_battle(env.P); run_until(env, 90.0); near(h[4].stop_fade, 1.5, 0.05, "a cart / quest end: 1.5 s")
+end)
+
+case("own songs: the own volume scales only them, at once", function()
+    near(music.group_gain(100, { gain_db = 0, head_db = 0, own = true }, 50), 0.5, 1e-9, "own")
+    near(music.group_gain(100, { gain_db = 0, head_db = 0 }, 50), 1.0, 1e-9, "DMC5's: untouched")
+    local env = own_env({ "a.mp3" })
+    local v = { music_volume = 100, music_own_volume = 100, music_theme = "random", music_random_pool = {} }
+    music.configure(env.P, v); music.set_battle(env.P, "combat"); run_until(env, 1.0); near(env.api.group, 1.0, 1e-9, "100")
+    v.music_own_volume = 40; music.configure(env.P, v); run_until(env, 1.1); near(env.api.group, 0.4, 1e-9, "moved while it plays")
+end)
+
+case("own songs: a broken or too short file is skipped, alone it leaves Wilds' music; a refresh tries it again", function()
+    local env = own_env({ "bad.mp3", "good.mp3", "tiny.wav" }, { len = { ["tiny.wav"] = 0.4 } })
+    local load0 = env.api.load_stream
+    env.api.load_stream = function(name, path, ...) if path:find("bad", 1, true) then return false, "invalid file" end return load0(name, path, ...) end
+    for _, f in ipairs({ "bad.mp3", "tiny.wav" }) do
+        env.P.theme = music.own_id(f)
+        music.set_battle(env.P, "pre"); run_until(env, env.now + 0.5)
+        eq(env.api.nh, 0, f .. ": nothing played"); eq(env.P.nstreams, 0, f .. ": nothing left loaded")
+        check(not music.can_play(env.P), f .. ": Wilds keeps its music"); check(env.P.err:find(f, 1, true), "the menu names it: " .. env.P.err)
+    end
+    env.P.theme = "random"
+    music.set_battle(env.P, "pre"); run_until(env, env.now + 0.5)
+    eq(env.P.T and env.P.T.id, music.own_id("good.mp3"), "Random plays the good one")
+    env.api.load_stream = load0
+    music.scan_own(env.P)
+    env.P.theme = music.own_id("bad.mp3"); check(music.can_play(env.P), "after a refresh it may try again")
+end)
+
+case("own songs: refresh adds and removes without touching the song that plays; no folder and an old plugin are told apart", function()
+    local env = own_env({ "a.mp3" })
+    local list = env.P.lib.list
+    music.set_battle(env.P, "combat"); run_until(env, 1.0)
+    env.files = { "b.mp3", "c.mp3" }; music.scan_own(env.P)
+    eq(env.P.lib.list, list, "the same table (the menu holds it)"); eq(#list, 2, "a out, b and c in")
+    run_until(env, 40.0); eq(env.api.nh, 2, "a.mp3 keeps looping to the end of the fight")
+    env.files = nil; eq(music.scan_own(env.P).state, "none", "no folder"); eq(#list, 0, "empty")
+    env.api.list_files = nil; eq(music.scan_own(env.P).state, "old", "a plugin before 1.2.3")
+end)
+
+-- ------------------------------------------------------------------ 0.2.4 fixes (synthetic: no extracted files needed)
+
+-- a straight track of 8 s segments with four stems each
+local function four_stems()
+    local function seg()
+        local st = {}
+        for i = 1, 4 do st[i] = { file = "audio/s_" .. i .. ".flac", volume_db = 0, rtpc = {} } end
+        return { type = "segment", silent = false, duration_ms = 8000, entry_ms = 0, exit_ms = 8000, cues_ms = {}, volume_db = 0, rtpc = {}, stems = st }
+    end
+    local by_rank = {}
+    for _, r in ipairs({ "SR_E", "SR_D", "SR_C", "SR_B", "SR_A", "SR_S", "SR_SS", "SR_SSS" }) do by_rank[r] = 10 end
+    return { format = "dhw-music-1", title = "Four", character = "X", type = "straight",
+        rank_names = { "SR_E", "SR_D", "SR_C", "SR_B", "SR_A", "SR_S", "SR_SS", "SR_SSS" },
+        states = { pre_combat = 10, outro = 11, off = 11, silence = 11, combat_by_rank = by_rank },
+        switch = { meter = { tempo = 120, beats_per_bar = 4 }, props = { Volume = 0 }, rules = { { src = { -1 }, dst = { -1 }, src_sync = "Immediate",
+            fade_out = { time_ms = 0, offset_ms = 0 }, fade_in = { time_ms = 0, offset_ms = 0 }, play_post_exit = true } } },
+        nodes = {
+            ["10"] = { type = "playlist", silent = false, volume_db = 0, items = { { item_id = 1, mode = "ContinuousSequence", loop = 1,
+                children = { { item_id = 2, segment = 20, loop = 0 }, { item_id = 3, segment = 21, loop = 0 } } } } },
+            ["20"] = seg(), ["21"] = seg(),
+            ["11"] = { type = "playlist", silent = true, volume_db = 0, items = {} },
+        } }
+end
+
+case("0.2.4: slow file loading: every stem of a segment still gets the same start and the same place in the file", function()
+    local env = new_env({ load_json = four_stems })
+    music.scan_all(env.P)
+    local load0 = env.api.load_stream
+    env.api.load_stream = function(...) env.now = env.now + 0.05; return load0(...) end   -- 0.2 s for the four
+    env.events = { { 0.0, "combat", 3, 0.5 } }
+    run_until(env, 1.0)
+    check(env.api.nh >= 4, "four stems play")
+    local first = env.api.handles[1]
+    for h = 1, 4 do
+        local hd = env.api.handles[h]
+        near(hd.t, first.t, 1e-9, "same start"); near(hd.off, first.off, 1e-9, "same place in the file")
+        check(hd.t >= hd.call_time + music.MIN_AHEAD - 1e-9, "scheduled ahead of the clock, not in the past")
+    end
+end)
+
+case("0.2.4: with time to spare a segment loads one stem per frame; a due one loads whole", function()
+    local env = new_env({ load_json = four_stems })
+    music.scan_all(env.P)
+    local n, worst = 0, 0
+    local load0 = env.api.load_stream
+    env.api.load_stream = function(name, ...) n = n + 1; return load0(name, ...) end
+    env.events = { { 0.0, "combat", 3, 0.5 } }
+    run_until(env, 0.0); eq(n, 4, "the first segment is due: all four at once")
+    local seen = n
+    run_until(env, 30.0, function() worst = math.max(worst, n - seen); seen = n end)
+    check(worst <= 1, "later ones: at most one a frame (" .. worst .. ")")
+    eq(env.api.bad_play, 0, "never played before it was loaded")
+end)
+
+case("0.2.4: no clock from the plugin (no sound device): can_play is false; a test that can't start lets go", function()
+    local env = new_env({ load_json = four_stems })
+    music.scan_all(env.P)
+    check(music.can_play(env.P), "with a device")
+    local time0 = env.api.time
+    env.api.time = function() return false, "no device" end
+    check(not music.can_play(env.P), "without: Wilds keeps its own music")
+    env.api.time = time0
+    local env2 = new_env({ load_json = function() return nil end })
+    music.scan_all(env2.P)
+    music.test_start(env2.P); run_until(env2, 0.5)
+    eq(env2.P.test, nil, "the test is over"); eq(env2.P.want, "off", "nothing wanted")
+end)
+
 -- ------------------------------------------------------------------ 0.2.1 fixes (synthetic: no extracted files needed)
 
 case("0.2.1: an outro is ignored unless a fight is on (cart / quest end, silence, idle)", function()
@@ -431,7 +587,7 @@ case("missing character themes: warning fires for any one missing and names them
     music.scan_all(env.P)
     check(music.missing_four(env.P), "two of five missing: the hint fires")
     eq(music.missing_warning(env.P),
-        "Not extracted: Devil Trigger, Subhuman. They come from DMC5's latest update: verify DMC5's files in Steam, then run the extractor again.",
+        "Not extracted: Devil Trigger, Subhuman. Verify DMC5's files in Steam (Bury the Light needs its latest update; a DMC5 music mod can also be in the way), then run the extractor again.",
         "the warning names the two")
     local one = new_env({ load_json = function(rel)
         if rel:find("/vergil/") then return nil end
@@ -831,7 +987,7 @@ case("straight (Bury the Light): intro once, loop forever chained exit -> entry,
     near(segs[2].entry, segs[1].start + intro_exit, 1e-3, "loop entry = intro exit")
     near(segs[3].entry, segs[2].entry + 102.376112240477, 1e-3, "loop again after its own length")
     local ih = handles_of(env, "audio/92089441_")[1]
-    near(ih.off, 0.78, 0.01, "the intro's 0.8 s lead-in (before its entry cue) is skipped, not played late")
+    near(ih.off, 0.8 - (music.LEAD - music.MIN_AHEAD), 0.01, "the intro's 0.8 s lead-in (before its entry cue) is skipped, not played late")
     eq(#filter(env.trace, "seg", "riser"), 0, "no riser layer"); eq(env.api.vol_calls, 0, "no RTPC volume calls")
     eq(ih.fade, nil, "no fade-in at the start")
     run_until(env, 130.0)
@@ -850,7 +1006,7 @@ case("straight (Bury the Light): intro once, loop forever chained exit -> entry,
     music.set_battle(env.P, "pre")
     run_until(env, 140.0)
     local again = handles_of(env, "audio/92089441_")
-    eq(#again, 2, "intro played again"); eq(again[2].fade, nil, "no fade on restart"); near(again[2].off, 0.78, 0.01, "from its entry")
+    eq(#again, 2, "intro played again"); eq(again[2].fade, nil, "no fade on restart"); near(again[2].off, 0.8 - (music.LEAD - music.MIN_AHEAD), 0.01, "from its entry")
     eq(env.api.bad_play, 0, "no play_at without a stream")
 end)
 

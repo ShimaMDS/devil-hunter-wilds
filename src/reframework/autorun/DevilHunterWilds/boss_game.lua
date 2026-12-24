@@ -62,7 +62,9 @@ end
 local FAIL_MAX = 60
 local SELECT_EVERY = 10
 local HIT_KEEP_S = 15.0        -- the monster the master hunter hit last counts for this long
-local DEAD_KEEP_S = 6.0        -- a dead / captured monster stays selected (the bar drains and fades) for this long
+-- a dead / captured monster stays selected (the bar drains and fades) for this long. 0.2.4: 6.0 before, but the bar is
+-- gone after 4.27 s, so with a second monster there no bar showed for the rest
+local DEAD_KEEP_S = 4.3
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local warned = {}
@@ -352,7 +354,7 @@ function M.reset()
 end
 
 function M.retry()
-    M.failed = false
+    M.failed, M.fails = false, 0
     warned = {}
 end
 
@@ -395,7 +397,7 @@ local function reselect(now)
     source_of = why
 end
 
-local fails = 0
+M.fails = 0            -- failed reads in a row (M.retry starts it over)
 
 local function read_inner(inp, now)
     frame_n = frame_n + 1
@@ -445,7 +447,7 @@ function M.read(inp, now)
     if M.failed then inp.ok = false; return false end
     local ok, res = pcall(read_inner, inp, now)
     if ok then
-        fails = 0
+        M.fails = 0
         inp.ok = res
         if not res and not cur then M.status_text = "none" end
         return res
@@ -454,9 +456,9 @@ function M.read(inp, now)
     cur, cur_dead_t = nil, nil
     cache = {}
     next_sel = 0
-    fails = fails + 1
+    M.fails = M.fails + 1
     M.status_text = "read failed"
-    if fails >= FAIL_MAX then
+    if M.fails >= FAIL_MAX then
         M.failed = true
         M.status_text = "failed"
         warn_once("read", "monster bar: reading the monster failed " .. FAIL_MAX .. " frames in a row, bar off: " .. tostring(res))

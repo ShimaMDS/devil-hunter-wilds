@@ -27,7 +27,7 @@ local NAME_DY = 0.10              -- the name's top above the health piece's top
 -- The name (the user, 2026-12-13: "should be edited to be more readable": thin Cinzel at 22 px and 70 % white was lost on
 -- bright ground): 26 px, opaque, a 1.5 px dark outline and a soft drop shadow.
 local NAME_ALPHA = 1.0
-local FONT_SIZE = 26
+local FONT_SIZE = 26              -- at 1440p; scaled with the screen height since 0.2.4 (fs / px in draw_impl)
 local OUTLINE = 1.5               -- px; drawn as 4 offset copies in OUTLINE_RGB
 local OUTLINE_A = 0.85
 local SHADOW = 2.5                -- px down-right
@@ -91,13 +91,13 @@ M.FONTS = {
     cinzel = { "Cinzel", true }, cinzel_black = { "Cinzel Black", false }, old_english = { "Old English Text MT", false },
     felix = { "Felix Titling", false }, segoe = { "Segoe UI", false },
 }
-local font_key = nil
-local function make_font(key)
-    font_key = key
+local font_key, font_size = nil, FONT_SIZE
+local function make_font(key, size)
+    font_key, font_size = key, size
     font = nil
     if not (d2d and d2d.Font and d2d.Font.new) then return end
     local f = M.FONTS[key] or M.FONTS.cinzel
-    local ok, fo = pcall(d2d.Font.new, f[1], FONT_SIZE, f[2], false)
+    local ok, fo = pcall(d2d.Font.new, f[1], size, f[2], false)
     if ok then font = fo end
     name_for = nil
 end
@@ -105,7 +105,7 @@ local function measure_name(name)
     if name == name_for then return name_w end
     name_for = name
     local ok, w = pcall(function() return font:measure(name) end)
-    name_w = (ok and type(w) == "number") and w or #name * FONT_SIZE * 0.62
+    name_w = (ok and type(w) == "number") and w or #name * font_size * 0.62
     return name_w
 end
 M.draws = 0
@@ -136,6 +136,8 @@ local function draw_impl(view, cfg)
     local a = view.ga * view.ma
     if a <= 0.003 then return end
     local bh = floor(PIECE_H * cfg.boss_h * sh / 1080 + 0.5)
+    local px = sh / 1440                                     -- the name, its outline and the icons were tuned at 1440p
+    local fs = floor(FONT_SIZE * px + 0.5)
     local span = cfg.boss_w / 100 * sw                       -- the fill's visible span
     local bw = span / (model.X1 - model.X0)                  -- the whole piece
     -- the piece's left edge on a whole pixel: every inner boundary derives from it
@@ -192,12 +194,12 @@ local function draw_impl(view, cfg)
         image(one.body, sbx, sby, sbw, sbh, a)
         local c = view.st_mode == 2 and C_TIRED or C_STAM
         layer(set, c, view.st_p, view.st_s0, view.st_s1, view.st_ff, a * view.st_a, sbx, sby, sbw, sbh)
-        name_y = sby + sbh * FILL_T - bh * NAME_GAP - FONT_SIZE * LINE_H
+        name_y = sby + sbh * FILL_T - bh * NAME_GAP - fs * LINE_H
     end
 
     if cfg.boss_name then
         local fk = cfg.boss_name_font or "cinzel"
-        if fk ~= font_key then make_font(fk) end
+        if fk ~= font_key or fs ~= font_size then make_font(fk, fs) end
     end
     local row_x = nil   -- nil = no name drawn: the row is centred over the bar (the user, 2026-12-13)
     if cfg.boss_name and font and view.name ~= "" then
@@ -206,29 +208,30 @@ local function draw_impl(view, cfg)
             local name = view.name
             local sa = floor(aa * SHADOW_A + 0.5)
             local oa = floor(aa * OUTLINE_A + 0.5)
-            d2d.text(font, name, fill_l + SHADOW, name_y + SHADOW, (sa << 24) | OUTLINE_RGB)
+            local ol, sd = OUTLINE * px, SHADOW * px
+            d2d.text(font, name, fill_l + sd, name_y + sd, (sa << 24) | OUTLINE_RGB)
             local oc = (oa << 24) | OUTLINE_RGB
-            d2d.text(font, name, fill_l - OUTLINE, name_y, oc)
-            d2d.text(font, name, fill_l + OUTLINE, name_y, oc)
-            d2d.text(font, name, fill_l, name_y - OUTLINE, oc)
-            d2d.text(font, name, fill_l, name_y + OUTLINE, oc)
+            d2d.text(font, name, fill_l - ol, name_y, oc)
+            d2d.text(font, name, fill_l + ol, name_y, oc)
+            d2d.text(font, name, fill_l, name_y - ol, oc)
+            d2d.text(font, name, fill_l, name_y + ol, oc)
             d2d.text(font, name, fill_l, name_y, (aa << 24) | 0xFFFFFF)
-            row_x = fill_l + measure_name(name) + FONT_SIZE * AIL_NAME_GAP
+            row_x = fill_l + measure_name(name) + fs * AIL_NAME_GAP
         end
     end
 
     local ail = view.ail
     if cfg.boss_ailments ~= false and ail then
-        local icon = floor(FONT_SIZE * AIL_ICON + 0.5)
-        local gh = FONT_SIZE * AIL_GAUGE_H
+        local icon = floor(fs * AIL_ICON + 0.5)
+        local gh = fs * AIL_GAUGE_H
         local gw = icon * AIL_GAUGE_W
-        local line = FONT_SIZE * LINE_H
+        local line = fs * LINE_H
         local y = name_y + (line - icon - gh) * 0.5
         local x = row_x
         if not x then
             local n = 0
             for i = 1, #ail do local e = ail[i]; if e.on or e.f >= AIL_MIN_F then n = n + 1 end end
-            local width = n * icon + (n > 1 and (n - 1) * FONT_SIZE * AIL_GAP or 0)
+            local width = n * icon + (n > 1 and (n - 1) * fs * AIL_GAP or 0)
             x = bx + (model.X0 + model.X1) * 0.5 * bw - width * 0.5
         end
         local now = view.t or 0.0
@@ -250,7 +253,7 @@ local function draw_impl(view, cfg)
                     if frac > 1.0 then frac = 1.0 end
                     if frac > 0.0 then rect(gx, gy, gw * frac, gh, (floor(a * 255 + 0.5) << 24) | rgb) end
                 end
-                x = x + icon + FONT_SIZE * AIL_GAP
+                x = x + icon + fs * AIL_GAP
             end
         end
     end

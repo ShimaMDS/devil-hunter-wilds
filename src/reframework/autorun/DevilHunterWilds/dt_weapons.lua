@@ -31,7 +31,7 @@ M.TUNE = {
     lbg_focus_k = 3.0,          -- Light Bowgun: Focus Blast ammo recovers x3 (a round every ~12 s instead of 35 s)
     hbg_fire_k = 1.5,           -- Heavy Bowgun: Ignition fires x1.5 as fast (the countdown is sped up, NO energy refund)
     hbg_refill_k = 2.0,         -- ... and the Ignition gauge refills x2 as fast outside Ignition
-    ls_max_level = 4,           -- Long Sword: a counter raises the Spirit level one step, up to RED (app.Wp03Def.AURA_LEVEL 4)
+    ls_max_level = 4,           -- Long Sword: a counter takes the Spirit level straight to RED (app.Wp03Def.AURA_LEVEL 4)
     ls_renki_fill = 1.0,        -- ... and fills the Spirit gauge to this share
     db_stamina_share = 1.0,     -- Dual Blades: a perfect dodge refills stamina to this share of the maximum
     bow_gauge_k = 2.0,          -- Bow: the Trick Arrow gauge fills x2 from landed shots (the user's pick, 2026-12-16)
@@ -145,7 +145,7 @@ E[2] = {
 }
 
 -- Long Sword (3): the Spirit level doesn't decay (the level's countdown, AuraGauge, stays full), and every landed counter
--- (Foresight Slash / Iai Spirit Slash) raises the level one step (white > yellow > red) and fills the Spirit gauge. Helm
+-- (Foresight Slash / Iai Spirit Slash) takes the level straight to red and fills the Spirit gauge. Helm
 -- Breaker still spends a level (consumeAuraLevel is untouched). PROVEN: set_AuraLevel, setNormalized(x, false) on both
 -- gauges (the user saw red and full, 2026-12-16). NEW: that holding AuraGauge full stops the decay for good
 -- (wp_ls_probe.lua).
@@ -209,8 +209,7 @@ E[4] = {
     reset = function(st) st.arm_until, st.seen_charge = 0.0, false end,
 }
 
--- Hunting Horn (5): song timers paused (the hook on cWp05MusicSkill.updateSkillTimer, PROVEN), songs played during DT start
--- at full length (a timer that jumps up is a new song: set to its _SkillMaxTimer), a landed Offset Melody (offset)
+-- Hunting Horn (5): song timers paused (the hook on cWp05MusicSkill.updateSkillTimer, PROVEN), a landed Offset Melody (offset)
 -- refreshes every active song to full. NEW: that _SkillMaxTimer is the song's full length (wp_hh_probe.lua). Raw float
 -- reads and writes at 0x20 + i * 4 (a System.Single[]'s data), as the 5.5 probe read them.
 local HH_DATA = 0x20
@@ -561,6 +560,8 @@ function M.update(s, hunter, wh, wp, on, dt, bonus, v, action)
     -- the handling object must be this weapon's own class (checked once per object)
     local addr = wh:get_address()
     if addr ~= s.wh_addr then
+        -- (0.2.4) also another weapon of the same type (the Seikret's second one): the first one's gauge peaks aren't its
+        if s.wh_addr then reset_weapon(s, wp) end
         s.wh_addr = addr
         local ok, name = pcall(function() return wh:get_type_definition():get_full_name() end)
         s.wh_ok = ok and name == ("app.cHunterWp%02dHandling"):format(wp)
@@ -703,25 +704,33 @@ local function ug_pre(s, args, st)
     local sk = h:call("get_HunterSkill")
     local r = sk and sk:call("getSkillGuardPowerDamageRateEnableGuard")
     if type(r) == "number" and r < 0.999 then skip3 = true end
+    -- (0.2.4) recorded before the first change, so an error half way still gets everything back (ug_restore)
     local rec = {}
+    st.dhw_ug = rec
     ug_flip(ad, rec, skip3)
     local dad = hi:get_field("<DamageAttackData>k__BackingField")
     if dad and (not ad or dad:get_address() ~= ad:get_address()) then ug_flip(dad, rec, skip3) end
     if #rec > 0 then
-        st.dhw_ug = rec
-        st.dhw_ug_di = di
         st.dhw_ug_stam = di:get_field("_GuardReactionForStamina")
+        st.dhw_ug_di = di
+    else
+        st.dhw_ug = nil
+    end
+end
+
+-- the attack's own values back, each under its own pcall: one failure must not leave the others changed
+local function ug_restore(st)
+    local rec = st.dhw_ug
+    st.dhw_ug = nil
+    for i = 1, rec and #rec or 0, 3 do
+        pcall(rec[i].set_field, rec[i], "_GuardType", rec[i + 1])
+        if rec[i + 2] ~= "nil" then pcall(rec[i].set_field, rec[i], "_IsTechGuardBreak", rec[i + 2]) end
     end
 end
 
 local function ug_post(s, st)
-    local rec = st.dhw_ug
-    if not rec then return end
-    st.dhw_ug = nil
-    for i = 1, #rec, 3 do
-        rec[i]:set_field("_GuardType", rec[i + 1])
-        if rec[i + 2] ~= "nil" then rec[i]:set_field("_IsTechGuardBreak", rec[i + 2]) end
-    end
+    if not st.dhw_ug then return end
+    ug_restore(st)
     local di = st.dhw_ug_di
     st.dhw_ug_di = nil
     local r = di:get_field("_GuardReaction")
@@ -732,7 +741,7 @@ local function ug_post(s, st)
         di:set_field("_GuardReactionForStamina", st.dhw_ug_stam)
     end
 end
-M.ug_pre, M.ug_post = ug_pre, ug_post      -- for the tests
+M.ug_pre, M.ug_post, M.ug_restore = ug_pre, ug_post, ug_restore      -- for the tests
 
 -- Returns how many hooks were installed. A failed one is the caller's to log; the others keep working.
 function M.install_hooks(s)
@@ -788,14 +797,14 @@ function M.install_hooks(s)
             if not (s.gate.pg_addr and s.gate.pg_addr == s.master_addr) then return end
             local ok = pcall(ug_pre, s, args, st)
             if not ok then
-                st.dhw_ug = nil
+                ug_restore(st)
                 s.hook_off.unguard = true
             end
         end, function(retval)
             local st = thread.get_hook_storage()
             if st and st.dhw_ug then
                 local ok = pcall(ug_post, s, st)
-                if not ok then st.dhw_ug = nil; s.hook_off.unguard = true end
+                if not ok then s.hook_off.unguard = true end   -- (ug_post restores before anything that can fail)
             end
             return retval
         end)

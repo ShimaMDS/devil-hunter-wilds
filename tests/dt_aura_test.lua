@@ -124,5 +124,28 @@ check(a.end_active == 0 and a.playing, "a new DT clears a leftover end burst")
 DA.update(a, hunter, false, false, 16.0)                   -- DT ends with the look off: nothing
 check(count(finish) == 2, "no end burst with the look off")
 
+-- 0.2.4: the end burst follows the gear-change rule too: nothing stays attached to a hunter whose parts are being swapped
+do
+    local hook
+    sdk.hook = function(_, pre) hook = pre end
+    sdk.find_type_definition = function() return { get_method = function() return {} end } end
+    sdk.to_managed_object = function(o) return o end
+    local building = false
+    hunter.isEquipBuildEnd = function() return not building end
+    local b = DA.new()
+    check(DA.install_equip_hook(b), "hook installed")
+    local function dt(t) DA.update(b, hunter, true, true, t, "blue"); DA.update(b, hunter, true, false, t + 0.1, "blue") end
+    dt(100.0); check(b.end_active == 1, "the end burst plays")
+    hook({ nil, obj({ addr = 7 }) }); check(b.end_active == 1, "another hunter's gear change: nothing")
+    hook({ nil, hunter }); check(b.end_active == 0, "our gear change: the burst lets go at once")
+    dt(110.0); building = true
+    DA.update(b, hunter, true, false, 110.2, "blue"); check(b.end_active == 0, "a rebuild seen without the hook: it lets go")
+    building = false
+    DA.update(b, hunter, true, true, 120.0, "blue"); building = true
+    local before = count(finish)
+    DA.update(b, hunter, true, false, 120.1, "blue")
+    check(b.end_active == 0 and count(finish) == before, "Devil Trigger ending during a rebuild: no burst")
+end
+
 if fails > 0 then error(string.format("dt_aura_test: %d of %d cases failed", fails, n)) end
 print(string.format("dt_aura_test: %d cases ok", n))

@@ -22,6 +22,7 @@ M.DEFAULTS = {
     multihit_fair = true,          -- multi-hits (saw, spin, pierce, arrows) get the 240 fps tick count at any frame rate
     music_on = false,              -- B4: DMC5's battle themes (needs DevilHunterWildsAudio.dll 1.2.0 and the extracted tracks)
     music_volume = 70,
+    music_own_volume = 100,        -- the player's own songs (reframework\my_music), on top of music_volume
     music_riser = true,            -- the build-up layer that rises with the gauge toward S
     music_theme = "random",        -- "random" | a track id (nero, dante, v, vergil, vm, dmc3_battle_1 ...)
     music_random_pool = { "nero", "dante", "v", "vergil" },   -- what Random picks from (empty = these four)
@@ -75,7 +76,7 @@ M.DEFAULTS = {
 M.FREE_STRINGS = { music_theme = true }   -- strings that are not from a fixed list
 -- old saved enum values -> their new names (2026-12-16: the capture mark's three line styles became two shard images)
 M.RENAMED = { boss_capture_style = { subtle = "dark", bold = "dark", bright = "light" } }
-M.MAX_POOL = 64
+M.MAX_POOL = 512       -- the Random pool can hold own songs too (0.2.4; 64 before)
 M.ENUMS = {
     rules = { "dmc5", "mhgu" },
     penalty = { "every_hit", "knockdown_caught" },
@@ -91,6 +92,7 @@ M.ENUMS = {
 M.INTS = { dt_pad_combo = true, dt_key = true, menu_key = true }   -- whole numbers (a button mask / a VK code)
 M.RANGES = {
     hud_x = { 0, 100 }, hud_y = { 0, 100 }, hud_scale = { 0.3, 3.0 }, volume = { 0, 100 }, turbo_factor = { 1.0, 1.3 },
+    music_own_volume = { 0, 200 },
     music_volume = { 0, 200 },   -- above 100 amplifies (the user asked for 200, 2026-12-09)
     bars_x = { 0, 100 }, bars_y = { 0, 100 }, bars_scale = { 0.3, 2.0 }, bars_low_hp = { 0, 50 },
     party_bars_scale = { 0.1, 1.5 }, party_bars_dx = { -60, 60 }, party_bars_dy = { -60, 60 },
@@ -244,7 +246,7 @@ end
 -- start = fn, stop = fn, stop_now = fn, playing = fn() -> bool }
 function M.draw_music(S, mu)
     row_check(S, "music_on", "Play DMC5 battle music",
-        "Plays DMC5's battle themes during hunts, following your style rank as in DMC5. Needs DevilHunterWildsAudio.dll 1.2.1 and the tracks extracted with the DHW Music Extractor. While it's on, Wilds' own battle music is muted (its kill and quest-clear jingles still play); turning it off mid-fight gives Wilds' music back.")
+        "Plays DMC5's battle themes during hunts, following your style rank as in DMC5. Needs DevilHunterWildsAudio.dll 1.2.1 and the tracks extracted with the DHW Music Extractor, or your own songs in reframework\\my_music. While it's on, Wilds' own battle music is muted (its kill and quest-clear jingles still play); turning it off mid-fight gives Wilds' music back.")
     local c, v = imgui.slider_int("Music volume", S.v.music_volume, 0, 200)
     if c then S.v.music_volume = v; M.touch(S) end
     tip("Loudness of the battle music: 100 = as extracted, up to 200 = twice as loud.")
@@ -266,8 +268,28 @@ function M.draw_music(S, mu)
         M.touch(S)
     end
     tip("Which track plays. Random picks one from the ticked list at each fight and keeps it until the fight ends.")
-    if mu.known and #list < mu.known then
-        imgui.text(string.format("%d of %d tracks found: more tracks: run the DHW Music Extractor.", #list, mu.known))
+    local n_dmc5 = 0
+    for i = 1, #list do if not list[i].own then n_dmc5 = n_dmc5 + 1 end end
+    -- not for a player who only uses own songs
+    if mu.known and n_dmc5 < mu.known and (n_dmc5 > 0 or #list == 0) then
+        imgui.text(string.format("%d of %d DMC5 tracks found: more tracks: run the DHW Music Extractor.", n_dmc5, mu.known))
+    end
+    if mu.own then
+        local own = mu.own()
+        local c4, v4 = imgui.slider_int("Own songs volume", S.v.music_own_volume, 0, 200)
+        if c4 then S.v.music_own_volume = v4; M.touch(S) end
+        tip("For your own songs only, on top of the music volume. 100 is about as loud as the DMC5 themes for most songs.")
+        if own.state == "old" then
+            imgui.text("Your own songs need the new DevilHunterWildsAudio.dll: close the game and copy it again.")
+        else
+            imgui.text(own.count > 0 and string.format("Your own songs: %d found.", own.count)
+                or "Your own songs: none yet. Put them in reframework\\my_music in the game folder.")
+            if own.skipped > 0 then
+                imgui.text(string.format("%d file(s) there can't be played: use MP3, FLAC, OGG or WAV.", own.skipped))
+            end
+        end
+        if mu.own_refresh and imgui.button("Look for new songs##dhw_mown") then mu.own_refresh() end
+        tip("Reads reframework\\my_music again. Your songs then show up under Theme and in the Random pool. They start with the fight, loop, and fade out at the end; they don't change with your style rank.")
     end
     if #list > 0 and imgui.tree_node("Random pool") then
         local pool = S.v.music_random_pool
@@ -281,7 +303,7 @@ function M.draw_music(S, mu)
                 M.touch(S)
             end
         end
-        imgui.text("Empty list = the four character themes.")
+        imgui.text("Empty list = the four character themes (without them: every track).")
         imgui.tree_pop()
     end
     if imgui.tree_node("Test##dhw_musictest") then
@@ -297,12 +319,14 @@ function M.draw_music(S, mu)
         end
         if mu.start and imgui.button("Play##dhw_mplay") then mu.start() end
         tip("Starts a fight: the pre-combat part, then full combat after 4 seconds. Works in the hub, no monster needed.")
-        imgui.same_line()
-        if mu.stop and imgui.button("Stop##dhw_mstop") then mu.stop() end
-        tip("Ends the fight: the outro plays (or the track fades out).")
-        imgui.same_line()
-        if mu.stop_now and imgui.button("Stop now##dhw_mstopnow") then mu.stop_now() end
-        tip("Cuts the music with a short fade.")
+        if mu.testing and mu.testing() then   -- they end the test only, never a real fight's music
+            imgui.same_line()
+            if mu.stop and imgui.button("Stop##dhw_mstop") then mu.stop() end
+            tip("Ends the test: the outro plays (or the track fades out). In a real fight, the fight's music then comes back.")
+            imgui.same_line()
+            if mu.stop_now and imgui.button("Stop now##dhw_mstopnow") then mu.stop_now() end
+            tip("Ends the test with a short fade.")
+        end
         if mu.status then imgui.text("State: " .. tostring(mu.status())) end
         imgui.tree_pop()
     end
@@ -501,7 +525,7 @@ end
 -- HUD > Monster bar. ui.boss_status = fn() -> text, ui.boss_wilds_warning = fn() -> bool (both optional).
 function M.draw_boss(S, ui)
     row_check(S, "boss_on", "DMC5 monster bar",
-        "Draws DMC5's boss vitality bar for the large monster you are fighting: its health with the recent-damage chunk, and below it its stamina (the tired timer while it is tired). Status icons and damage numbers stay WildsHUD's. Switch WildsHUD's own monster health and stamina bars off in WildsHUD's menu.")
+        "Draws DMC5's boss vitality bar for the large monster you are fighting: its health with the recent-damage chunk, and above it its stamina (the tired timer while it is tired). Status icons and damage numbers stay WildsHUD's. Switch WildsHUD's own monster health and stamina bars off in WildsHUD's menu.")
     if ui and ui.boss_wilds_warning and ui.boss_wilds_warning() then
         imgui.text("WildsHUD's monster health / stamina bar is also on: switch it off in WildsHUD's menu.")
     end

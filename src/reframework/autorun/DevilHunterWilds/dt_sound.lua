@@ -51,8 +51,9 @@ end
 
 -- load the chosen set's files (once per choice, also when it failed: no retry every frame)
 local function ensure(d)
-    if d.loaded_set == d.set then return d.nloaded > 0 end
-    d.loaded_set = d.set
+    -- (0.2.4) a set that loaded nothing (no sound device yet) is tried again, at most every announcer.RETRY_S
+    if d.loaded_set == d.set and (d.nloaded > 0 or os.clock() < (d.retry_t or 0)) then return d.nloaded > 0 end
+    d.loaded_set, d.retry_t = d.set, os.clock() + announcer.RETRY_S
     local files = d.files
     for k in pairs(files) do files[k] = nil end
     d.err = ""

@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "0.2.3"
+local VERSION = "0.2.4"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -395,10 +395,11 @@ local function output_gain()
     else
         -- 2026-12-16 (0.2.1): marked done only on success (one failure left the music at half level for the session): retry in 10 s
         out_gain_retry_t = now + 10.0
-        elog("audio output gain failed: " .. tostring(ok and res or res))
+        game.warn_once("out_gain", "audio output gain failed (tried again every 10 s): " .. tostring(res))
     end
 end
 
+local after_test = false     -- the Music test ran and its track is still ending (music_frame)
 local MUSIC_RUSH_HP = 0.30   -- Silver Bullet's final rush below this share of the monster's health
 local CART_REENGAGE_S = 3.0  -- after a cart, the music may come back only this long after it, with the hunter alive again
 -- The selected monster's input, filled by boss_frame (monster bar section below) and read here for the music phase. It
@@ -428,6 +429,11 @@ local function music_frame(t, v, enabled)
         bg.cart_t = nil
     end
     game.battle_music_silence(on and music.can_play(MP))
+    -- (0.2.4) while the music is off, the mod is disabled, or the test plays and fades out, forget what our music was told,
+    -- so a fight that is still on engages again. Before, Stop on the Music test, or the mod switched off and on, left the
+    -- rest of that fight without any music (Wilds' own muted too).
+    if testing then after_test = true elseif after_test and not music.busy(MP) then after_test = false end
+    if not on or testing or after_test then game.music_resync() end
     if not on and not testing then
         if music.busy(MP) then
             if MP.want ~= "off" or MP.state ~= "off" then music.stop_all(MP, 0.5) end
@@ -436,9 +442,14 @@ local function music_frame(t, v, enabled)
         return
     end
     music.configure(MP, v)
-    if on then
+    if on and not testing and not after_test then
         local b = game.music_battle()   -- called every frame while on (a gap re-syncs it)
-        if b ~= nil and not testing then music.set_battle(MP, b) end
+        if b == "pre" and not game.in_quest then
+            -- (0.2.4) a new fight out in the field: Silver Bullet starts from its opening. Quest edges clear this too,
+            -- but between field fights there may be none.
+            phase_of, phase_n, fight_phase = {}, 0, 0
+        end
+        if b ~= nil then music.set_battle(MP, b) end
     end
     -- a monster down (dead / captured): its fight won't resume after the outro (game.battle_signal's RESUME_S)
     if on and not testing and kinp.ok and kinp.dead then game.music_no_resume() end
@@ -608,8 +619,9 @@ R.boss, R.boss_input = kst, kinp
 -- read_only: the bar is off but the music follows the monster (Silver Bullet): read it without drawing
 local function boss_frame(t, active, read_only)
     if not kst or not KG then return end
-    if (active or read_only) and not boss_was_on then pcall(KG.retry) end
-    boss_was_on = active or read_only
+    -- turned on again: try again after a failure (0.2.4: also when only the reading for the music had stayed on)
+    if (active and boss_was_on ~= "bar") or (read_only and not boss_was_on) then pcall(KG.retry) end
+    boss_was_on = active and "bar" or (read_only and "read") or false
     if active and S.test.boss then
         KM.test_inputs(kinp, t, S.test.boss_low)
         kinp.on = true
@@ -663,7 +675,7 @@ end
 
 -- ------------------------------------------------------------------ Devil Trigger (B5.1)
 -- Per frame (dt_frame, after the core's tick): the button's press edge, the state's tick (drain, cooldown, ready), the sound
--- settings and the HUD view. Events go to the sounds and to the view's times. Level 1 changes nothing in the game.
+-- settings and the HUD view. Events go to the sounds and to the view's times; the effects (dt_effects, dt_weapons) and the look run from here too.
 local function dt_event(kind, cause)
     local t = dtv.now
     if kind == "dt_on" then dtv.t_on = t
@@ -781,7 +793,7 @@ local function dt_frame(t, dt, active)
         if game.key_block then game.key_block.vk = 0 end
         if dts.on then DT.stop(dts, "disabled") end
         if dfx then DE.update(dfx, game.hunter, false, false, t, 0, false, DE.ARMOUR_ROUTE) end   -- every effect off, this frame
-        if daura then DA.update(daura, game.hunter, true, false, t) end   -- the aura off
+        if daura then DA.update(daura, game.hunter, v.dt_look == "dmc5", false, t, v.dt_colour) end   -- the aura off
         if dwp then DW.update(dwp, game.hunter, nil, nil, false, dt, nil, v, nil) end   -- the weapon effects off
         dtv.visible, dtv.on = false, false
         return
@@ -812,7 +824,7 @@ local function dt_frame(t, dt, active)
         local blocked = (combo ~= 0 or key ~= 0) and (S.win_open or game.ui_open())   -- REFramework's menu or our window
         local pressed = DI.poll(dti, t, combo, key, pad, game.key_down, blocked)
         if dti.cap_result then dt_capture_done(v) end
-        if pressed then DT.press(dts, s) end
+        if pressed and game.alive and game.hunter then DT.press(dts, s) end   -- (0.2.4) not while carted: it cost 1.5 bars
     end
     -- "drain only in combat": the monster bar's read (boss_game's selection, already made this frame) says whether a large
     -- monster is in combat; if that read is unavailable the gauge drains as usual
@@ -843,7 +855,8 @@ local function dt_frame(t, dt, active)
     if daura then DA.update(daura, game.hunter, v.dt_look == "dmc5", dts.on, t, v.dt_colour) end
     dtv.gauge, dtv.on = s.mp, dts.on
     -- no hunter (title screen, loading): nothing to show; the panel fallback in dt_game_shows says "shown" there
-    dtv.visible = v.hud_show and game.hunter ~= nil and dt_game_shows(t, v)
+    -- (0.2.4) its own thing: "Show the style rank" off hides the letter only (it used to hide this gauge as well)
+    dtv.visible = game.hunter ~= nil and dt_game_shows(t, v)
 end
 
 -- ------------------------------------------------------------------ image sets (0.2.2, docs\spec-0.2.2-vram.md)
@@ -908,7 +921,7 @@ local function image_wants(v, on)
         and not v.hud_test
     local pre_hud = pre and v.hud_show
     local pre_fx = pre_hud and v.hud_effects
-    local pre_bars = pre and v.bars_on
+    local pre_bars = pre and (v.bars_on or v.party_bars_on)   -- (0.2.4) the party bars use the same art
     local pre_dt = pre and v.dt_on
     local r = rk < 1 and 1 or (rk > 7 and 7 or rk)
     local hit_to = 0                                 -- where a paying hit at rank r lands (0: none / not known)
@@ -938,7 +951,7 @@ local function image_wants(v, on)
         end
     end
     W("bars", bars or pre_bars, bars, 1)             -- (0.2.3) urgent only by today's rule, never because of the preload
-    W("bars_glass", (bars and v.bars_glass) or (pre_bars and v.bars_glass), false, 10)
+    W("bars_glass", v.bars_glass and (bars or (pre and v.bars_on)), false, 10)
     local boss = v.boss_on and (fight or S.test.boss or (kst ~= nil and kst.view.visible))
     W("boss", boss or (pre and v.boss_on), boss, 3)
     -- the DT gauge while it shows; its effects from 2 bars on (preloaded before the 3-bar point) or while DT runs
@@ -969,7 +982,9 @@ local function image_wants(v, on)
     local ready = two and g >= (DT and DT.NEED or 30.0)
     for n = 3, 10 do
         if DT_POS[n] then
-            W(DT_POS[n], n == pn or n == pn + 1 or n == pn + 2 or pre_dt, n == pn, (n == pn + 2) and 9 or 5, short)
+            -- (0.2.4) 5 only for the outline drawn now and the next one. It was 5 for all but one, so the calm preload
+            -- loaded every outline before the dissolves, bursts and landing art a fight needs first.
+            W(DT_POS[n], n == pn or n == pn + 1 or n == pn + 2 or pre_dt, n == pn, (n == pn or n == pn + 1) and 5 or 9, short)
         end
     end
     for b = 1, 10 do
@@ -1215,7 +1230,11 @@ if d2d and hud then
                 R.party_drawn = R.party_drawn + 1    -- nothing to draw is still a working draw path
             end
         end
-        if not hud or not cur_view or not S.v.hud_show then pend.n = 0; return end
+        if not hud or not cur_view or not S.v.hud_show then
+            pend.n = 0
+            if hud and hud.theme and hud.theme.reset then pcall(hud.theme.reset) end   -- (0.2.4) shown again: no old rank's exit
+            return
+        end
         local ok, err = pcall(hud.draw, cur_view, pend, S.v)
         if not ok then game.warn_once("hud", "hud draw failed: " .. tostring(err)) end
         for i = 1, pend.n do pend[i] = nil end
@@ -1288,8 +1307,14 @@ if DT and DI then
     }
 end
 if MP then
+    -- (0.2.4) Stop and Stop now belong to the Music test (its fade out included). Without a test, Stop did nothing and Stop now
+    -- cut a real fight's music for the rest of that fight, Wilds' own still muted (the user, 2026-12-24).
+    local function testing() return MP.test ~= nil or after_test end
     ui.music = {
+        testing = testing,
         known = music.KNOWN_COUNT,
+        own = function() return MP.own end,
+        own_refresh = function() if MP.scan.done then music.scan_own(MP) end end,
         list = function() return MP.lib.list end,
         status = function() return music.status(MP) end,
         warn = function()
@@ -1303,7 +1328,7 @@ if MP then
         end,
         start =function() music.test_start(MP) end,
         stop = function() music.test_stop(MP) end,
-        stop_now = function() music.stop_all(MP, 0.3) end,
+        stop_now = function() if testing() then music.stop_all(MP, 0.3) end end,
     }
 end
 local function fill_live()
@@ -1433,6 +1458,7 @@ re.on_frame(function()
 end)
 
 re.on_script_reset(function()
+    if S.dirty then pcall(settings.save, S) end   -- (0.2.4) a change made in the last second was lost
     if mouse.saved ~= nil then mouse_free_safe(false) end   -- the camera's mouse mode back
     if KG then pcall(KG.reset) end
     -- 2026-12-16 (0.2.1): the button blocks off with the script (a stale combo / key stayed blocked until the next frame set it)

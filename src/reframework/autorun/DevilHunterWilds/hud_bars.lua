@@ -187,21 +187,21 @@ draw_impl = function(view, cfg)
 end
 
 -- Party members' mini bars (docs\spec-b3-party.md): the health cells only, at the game's own gauge spot. sts[i].view is the
--- row's model view, inps[i].x / .y the gauge panel's position in GUI units (the party HUD's view is 1920 x 1080 and keeps its
--- aspect: scale = height / 1080, centred across the width), cfg.party_bars_dx / dy move every bar in the same units.
+-- row's model view, inps[i].x / .y the gauge panel's position in GUI units, inps[i].vw / .vh the size of the party HUD's view in
+-- the same units (nil = 1920 x 1080). The view keeps its aspect and is centred. cfg.party_bars_dx / dy move every bar in those
+-- units. 0.2.4: the view's real size is used; 1920 x 1080 was assumed, which put the bars off on 16:10 screens.
 M.party_draws = 0
 function M.draw_party(sts, inps, n, cfg)
     G.draws = 0
     local sw, sh = d2d.surface_size()
-    local s = sh / 1080
-    local ox = (sw - 1920 * s) / 2
-    local u = cfg.party_bars_scale * s
     local dx, dy = cfg.party_bars_dx, cfg.party_bars_dy
     for i = 1, n do
         local v = sts[i].view
         if v.visible then
             local p = inps[i]
-            M.draw_cells(v, ox + (p.x + dx) * s, (p.y + dy) * s, u, v.ga)
+            local vw, vh = p.vw or 1920, p.vh or 1080
+            local s = math.min(sw / vw, sh / vh)
+            M.draw_cells(v, (sw - vw * s) / 2 + (p.x + dx) * s, (sh - vh * s) / 2 + (p.y + dy) * s, cfg.party_bars_scale * s, v.ga)
         end
     end
     M.party_draws = G.draws

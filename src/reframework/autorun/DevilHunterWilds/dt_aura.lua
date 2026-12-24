@@ -124,7 +124,7 @@ end
 -- M.END_SECONDS or when DT starts again
 local function end_stop(a)
     if a.end_active > 0 then kill_slots(a.end_pool, a.end_active) end
-    a.end_active = 0
+    a.end_active, a.end_addr = 0, nil
 end
 
 -- false only while the hunter's equipment is being rebuilt; true (or unreadable) otherwise
@@ -180,6 +180,7 @@ end
 -- DT just ended: the end burst, once, on the hunter
 local function play_end(a, hunter, colour, t)
     end_stop(a)
+    if not build_ended(hunter) then return end   -- (0.2.4) gear is being swapped: nothing gets attached now
     local hgo = hunter:call("get_GameObject")
     local htf = hgo and hgo:call("get_Transform")
     if not htf then return end
@@ -188,7 +189,7 @@ local function play_end(a, hunter, colour, t)
         play_in(slot(a.end_pool, i, "DHW_DT_End"), htf, p)
         a.end_active = i
     end
-    a.end_until = t + M.END_SECONDS
+    a.end_until, a.end_addr = t + M.END_SECONDS, hunter:get_address()
     a.ends = a.ends + 1
 end
 
@@ -235,7 +236,8 @@ function M.update(a, hunter, feature, on, t, colour)
             end
             a.was_on, a.burst_due = false, false
         end
-        if a.end_active > 0 and t >= a.end_until then end_stop(a) end
+        -- over, or (0.2.4) a gear swap began: the burst lets go of the hunter like the aura does
+        if a.end_active > 0 and (t >= a.end_until or (hunter and not build_ended(hunter))) then end_stop(a) end
         return
     end
     if a.end_active > 0 then end_stop(a) end                       -- DT again before the end burst finished
@@ -271,12 +273,14 @@ function M.install_equip_hook(a)
     local m = td and td:get_method("changeParts")
     if not m then return false end
     sdk.hook(m, function(args)
-        if not (a.playing and a.hunter_addr) then return end
-        local ok, mine = pcall(function()
+        if not (a.playing and a.hunter_addr) and a.end_active == 0 then return end
+        local ok, addr = pcall(function()
             local h = sdk.to_managed_object(args[2])
-            return h ~= nil and h:get_address() == a.hunter_addr
+            return h ~= nil and h:get_address() or nil
         end)
-        if ok and mine then pcall(hold, a) end
+        if not ok or addr == nil then return end
+        if a.playing and addr == a.hunter_addr then pcall(hold, a) end
+        if a.end_active > 0 and addr == a.end_addr then pcall(end_stop, a) end
     end, nil)
     return true
 end

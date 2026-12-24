@@ -57,7 +57,8 @@ local ui = { live = { rank = 3 }, reload_tuning = f, reset = f, test_drop = f, b
     dt = { status = f, press = f, fill = f, empty = f, pad_text = f, key_text = f, capture_pad = f, capture_key = f,
         clear_pad = f, clear_key = f, capture_text = f },
     music = { list = function() return { { id = "nero", label = "Nero" } } end, known = 20, status = f, warn = f,
-        start = f, stop = f, stop_now = f },
+        own = function() return { count = 1, skipped = 1, state = "ok" } end, own_refresh = f,
+        testing = function() return true end, start = f, stop = f, stop_now = f },
     menu = { key_text = function() return "F2" end, capture = f, clear = f, capture_text = f } }
 
 -- the REFramework menu entry

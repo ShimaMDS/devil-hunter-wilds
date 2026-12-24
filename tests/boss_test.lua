@@ -394,7 +394,19 @@ case("read: picks the monster, fills the input, extrapolates the tired timer, dr
     for k = 1, 12 do BG.read(inp, 22.0 + k / 60) end
     eq(inp.ok, true, "kept 2 s after death")
     for k = 1, 12 do BG.read(inp, 40.0 + k / 60) end
-    eq(inp.ok, false, "dropped 6 s after death")
+    eq(inp.ok, false, "dropped a while after death")
+    -- (0.2.4) a second monster takes over as soon as the dead one's bar is gone (4.27 s), not after 6 s
+    local A, B = fake_enemy(21, 500, 1000), fake_enemy(22, 900, 1000)
+    BG.src.lock = function() return A, nil end
+    BG.reset()
+    local t = 100.0
+    local function go(s) for _ = 1, math.floor(s * 60 + 0.5) do t = t + 1 / 60; BG.read(inp, t) end end
+    go(1); eq(inp.id, 21, "the first")
+    A.hp = 0; go(0.1); BG.src.lock = function() return B, nil end
+    go(3.9); eq(inp.id, 21, "its bar drains and fades")
+    go(0.6); eq(inp.id, 22, "then the second one's"); eq(inp.dead, false, "alive")
+    -- (0.2.4) turning the bar off and on starts the failure count over
+    BG.fails = 59; BG.retry(); eq(BG.fails, 0, "retry: a full set of tries again")
     -- a scene change forgets the monster
     local E2 = fake_enemy(8, 100, 100)
     BG.src.lock = function() return E2, nil end
@@ -699,6 +711,25 @@ local function icons()
     for i = 1, N do local k = last[i]:match("ail_(%a+)%.png") if k then out[#out + 1] = { k = k, x = rects[i][1], y = rects[i][3], w = rects[i][2] } end end
     return out
 end
+
+case("0.2.4: the name and the ailment icons scale with the screen height (1440p unchanged)", function()
+    local st = new_state({ hp = 500, st = 600 })
+    st.view.ail = ail_list({ poison = { f = 0.4 } })
+    st.view.t = 0
+    local sizes, new0, sw0, sh0 = {}, d2d.Font.new, SW, SH
+    d2d.Font.new = function(name, size, ...) sizes[#sizes + 1] = size; return new0(name, size, ...) end
+    local icon = {}
+    for _, h in ipairs({ 1440, 1080, 2160 }) do
+        SW, SH = h * 16 // 9, h
+        HB.init(); IM.preload()
+        draw(st.view); draw(st.view)
+        icon[h] = icons()[1].w
+    end
+    d2d.Font.new, SW, SH = new0, sw0, sh0
+    eq(table.concat(sizes, ","), "26,20,39", "one font per size, made once")
+    near(icon[1080] / icon[1440], 0.75, "1080p icons", 0.05); near(icon[2160] / icon[1440], 1.5, "4K icons", 0.05)
+    init()
+end)
 
 case("ailments: only started or active ones, in order; next to the name, or centred on its line without it", function()
     local st = new_state({ hp = 500, st = 600 })

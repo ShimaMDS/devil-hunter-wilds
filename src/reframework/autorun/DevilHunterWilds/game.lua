@@ -451,6 +451,9 @@ local function poll_quest()
     -- 2026-12-16 (0.2.1): a quest left without the end screen (abandon / return) never set in_quest false; no quest_end here
     if q_play and not play then drop_hunter(); M.in_quest = false end
     q_play, q_end = play, fin
+    -- 0.2.4 (2026-12-22): look the hunter up again at once. The one frame without a hunter ended Devil Trigger when a
+    -- field hunt became a quest mid-fight, and made Turbo take its own speed for the game's (x1.2 on x1.2 at every edge).
+    if last_resolve == -100.0 then M.master() end
 end
 
 -- Other real people in the session (game-facts: their hunters' GameObjects are "Player_Replica_N"; isMultiplay is also
@@ -516,6 +519,8 @@ function M.poll(t)
         local ok3, err3 = pcall(poll_people)
         if not ok3 then M.others = 0; warn_once("people", "player count failed: " .. tostring(err3)) end
     end
+    local okb, errb = pcall(M.track_battle)
+    if not okb then warn_once("battle", "battle state poll failed: " .. tostring(errb)) end
 end
 
 -- ------------------------------------------------------------------ Wilds' battle music (B4 part 3)
@@ -667,6 +672,25 @@ local function poll_battle_flag()
     elseif ib == false and bgm.battle then bgm.battle, bgm.silenced = false, false; blog("IsBattle poll -> false") end
 end
 
+-- Once per poll: Wilds' battle flag (bgm.battle), whether our music is on or not. Until 0.2.4 it was only followed with the
+-- music on (off by default), so without it a field hunt that became a quest mid-fight still reset the rank, and the image
+-- preload took the start of a fight for calm. A missing hook target is tried again once a second at 60 fps.
+M.HOOK_RETRY_FRAMES = 60
+function M.track_battle()
+    if not bgm.hooked then
+        if frame_n < (bgm.hook_next or 0) then return end
+        bgm.hook_next = frame_n + M.HOOK_RETRY_FRAMES
+        if not hook_battle_music() then return end
+    end
+    poll_battle_flag()
+end
+
+-- Forget what our music was told: the next music_battle() starts from Wilds' current state (a fight that is on engages
+-- again). The main script calls it every frame while the music is off, the mod is disabled or the Music test plays.
+function M.music_resync()
+    bgm.reported, bgm.drop_t, bgm.out_t, bgm.no_resume = nil, nil, nil, nil
+end
+
 -- Called every frame by the main script. want_silence: our music is on and can play. Mutes Wilds' battle music while
 -- a fight runs (again after each START), and gives it back if the feature is turned off mid-fight.
 function M.battle_music_silence(want_silence)
@@ -682,11 +706,10 @@ end
 -- The battle state for our music, as "pre" | "combat" | "outro", or nil = no change. Call every frame while the music
 -- feature is on; a gap of more than one frame (feature was off) starts over from Wilds' current state.
 function M.music_battle()
-    if not hook_battle_music() then return nil end
-    poll_battle_flag()
+    if not bgm.hooked then return nil end
     if frame_n - bgm.last_frame > 1 then
         if bgm.reported then blog("frame gap of " .. (frame_n - bgm.last_frame) .. ": re-sync") end
-        bgm.reported, bgm.drop_t, bgm.out_t, bgm.no_resume = nil, nil, nil, nil
+        M.music_resync()
     end
     bgm.last_frame = frame_n
     if bgm.reported == nil and not bgm.battle then return nil end

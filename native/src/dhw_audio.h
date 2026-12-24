@@ -11,7 +11,7 @@ extern "C" {
 }
 #endif
 
-#define DHW_AUDIO_VERSION "1.2.1"
+#define DHW_AUDIO_VERSION "1.2.3"
 
 /* log levels for the logger callback */
 #define DHW_LOG_INFO 0
@@ -30,6 +30,9 @@ void dhw_audio_set_logger(dhw_log_fn fn);
 /* Creates the engine (idempotent). null_device != 0 -> no playback device at all (tests): time only advances through
  * dhw_audio_pump. Returns 1 on success. Safe to call again after a failure (retries). */
 int dhw_audio_init(int null_device);
+
+/* Test only (before dhw_audio_init): opening a device gives miniaudio's silent Null backend, as on a PC with no output. */
+void dhw_audio_test_force_null_backend(int on);
 
 /* Stops everything now (used on_lua_state_destroyed). */
 void dhw_audio_stop_all_now(void);

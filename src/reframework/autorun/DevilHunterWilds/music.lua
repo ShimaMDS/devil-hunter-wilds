@@ -15,16 +15,28 @@ local M = {}
 
 M.DATA = "DevilHunterWilds/music/"                       -- json.load_file (relative to reframework\data)
 M.FILES = "reframework/data/DevilHunterWilds/music/"     -- paths handed to the audio plugin (relative to the game folder)
+-- The player's own songs (0.2.4): every playable file in this folder is a straight track (starts with the fight, loops whole,
+-- fades out), built in memory by own_manifest. Outside reframework\data on purpose: REFramework's fs.glob walks all of data
+-- and raises on a file name outside the ANSI code page, for every mod. Listed with the plugin's list_files (1.2.3) instead.
+M.OWN_DIR = "reframework/my_music"
+M.OWN_EXT = { flac = true, ogg = true, wav = true, mp3 = true }
+M.OWN_EXT_NO = { m4a = true, aac = true, wma = true, opus = true, aif = true, aiff = true, ape = true, mp4 = true, webm = true }
+M.OWN_DB = -12.0                  -- a finished master is ~12 dB louder than our normalised DMC5 tracks (jukebox 17: -12.4)
+M.OWN_MIN_S = 2.0                 -- shorter files are refused (a loop of nothing)
+M.OWN_MAX = 500                   -- files listed at most
 M.GROUP = "music"
 M.VOICES = 3                      -- overlapping instances of one stream (a segment's tail over its own next start)
 M.LOAD_AHEAD = 5.0                -- load a segment's streams this long before its start
 M.PLAN_AHEAD = 2.5                -- schedule it (play_at) this long before its start
 M.FILL_AHEAD = 10.0               -- keep the playlist chained this far ahead
-M.LEAD = 0.05                     -- an "immediate" sync point is this far in the future
-M.MIN_AHEAD = 0.03                -- never schedule closer than this (the rest is skipped into the file)
+-- 0.2.4 (2026-12-22): 0.05 / 0.03 before. An immediate start loads all its stems first; when that took longer than the lead
+-- (a hard disk, a cold cache), the start was already past and each stem began when its own file was open: layers out of
+-- step for the whole segment. 0.2 s is not heard as a delay; 0.15 s of it is for the plugin to open the files.
+M.LEAD = 0.2                      -- an "immediate" sync point is this far in the future
+M.MIN_AHEAD = 0.15               -- never schedule closer than this (the rest is skipped into the file)
 M.RTPC_PERIOD = 0.05              -- RTPC volume refresh (s), or at once when p moves by more than RTPC_DELTA
 M.RTPC_DELTA = 0.004             -- small: while p glides (P_RISE) the stems follow nearly every frame, no zipper steps
-M.LOADS_PER_FRAME = 4
+M.LOADS_PER_FRAME = 1             -- 0.2.4: one stem a frame while there is time (4 = a whole segment in one frame: 13-29 ms)
 M.TEST_COMBAT_AFTER = 4.0         -- the Music test goes from pre-combat to full combat after this many seconds
 M.MIN_STOP_FADE = 0.02            -- every audible stop fades at least this long (no clicks)
 M.END_MARGIN = 0.25               -- a segment is released this long after it ended
@@ -131,6 +143,7 @@ end
 
 local function sort_library(list)
     table.sort(list, function(a, b)
+        if (a.own ~= nil) ~= (b.own ~= nil) then return b.own ~= nil end   -- own songs after DMC5's
         local ka, kb = known_index(a.id), known_index(b.id)
         if ka ~= kb then return ka < kb end
         return a.label < b.label
@@ -143,6 +156,57 @@ local function plog(P, once_key, msg)
         P.logged[once_key] = true
     end
     if P.log then pcall(P.log, msg) end
+end
+
+-- FNV-1a of the file name: settings keep a track by its id, which must be plain letters and digits (settings.valid_id)
+local function own_id(name)
+    local h = 2166136261
+    for i = 1, #name do h = ((h ~ name:byte(i)) * 16777619) & 0xffffffff end
+    return ("own_%08x"):format(h)
+end
+M.own_id = own_id
+
+-- (Re)read the own songs' folder into the library (at the end of the scan, and from the menu's button). P.own = { count,
+-- skipped (audio files of a kind we can't play), state "ok" | "old" (plugin without list_files) | "none" (no folder) }.
+function M.scan_own(P)
+    local list, by_id = P.lib.list, P.lib.by_id
+    local n = 0
+    for i = 1, #list do
+        local e = list[i]
+        if e.own then
+            by_id[e.id] = nil
+            if P.bad then P.bad[e.id] = nil end      -- the file may have been replaced: try it again
+            P.logged["build:" .. e.id] = nil
+        else n = n + 1; list[n] = e end
+    end
+    for i = #list, n + 1, -1 do list[i] = nil end
+    local own = { count = 0, skipped = 0, state = "ok" }
+    P.own = own
+    local a = P.api or dhw_audio
+    if type(a) ~= "table" or type(a.list_files) ~= "function" then own.state = "old"; return own end
+    local ok, files = pcall(a.list_files, M.OWN_DIR)
+    if not ok or type(files) ~= "table" then own.state = "none"; return own end
+    table.sort(files)
+    local titles = {}
+    for i = 1, #files do
+        local name = files[i]
+        local title, ext = name:match("^(.+)%.(%w+)$")
+        ext = ext and ext:lower()
+        if ext and M.OWN_EXT[ext] and own.count < M.OWN_MAX then
+            local id = own_id(name)
+            if titles[title] then title = name end   -- song.mp3 next to song.flac: the second one keeps its extension
+            titles[title] = true
+            if not by_id[id] then
+                local e = { id = id, title = title, type = "straight", game = "own", own = name,
+                    label = title:gsub("##", "# #") .. " (your song)" }   -- ## would hide the rest of an imgui label
+                list[#list + 1] = e
+                by_id[id] = e
+                own.count = own.count + 1
+            end
+        elseif ext and M.OWN_EXT_NO[ext] then own.skipped = own.skipped + 1 end
+    end
+    sort_library(list)
+    return own
 end
 
 -- One manifest per call (the dynamic ones are 70-260 KB of JSON): returns true when the scan is complete.
@@ -171,6 +235,7 @@ function M.scan_step(P)
     local id = sc.queue[sc.i]
     if not id then
         sort_library(P.lib.list)
+        M.scan_own(P)
         sc.done = true
         return true
     end
@@ -190,7 +255,8 @@ function M.scan_step(P)
     return false
 end
 
--- The character themes the extractor reads from DMC5's latest update (patch_005), with the names players know.
+-- The character themes, with the names players know. Checked on a real DMC5 install 2026-12-22: Devil Trigger, Subhuman and
+-- Crimson Cloud are in the base game's pak; only the two Bury the Light versions need the latest update (patch_005).
 M.CHARACTER_THEMES = {
     { id = "nero", name = "Devil Trigger" },
     { id = "dante", name = "Subhuman" },
@@ -203,7 +269,8 @@ M.CHARACTER_THEMES = {
 -- the "no music tracks found" message covers that).
 function M.missing_themes(P)
     local out = {}
-    if not P.scan.done or #P.lib.list == 0 then return out end
+    -- nothing extracted at all, or only own songs: the player may not have DMC5
+    if not P.scan.done or not P.lib.list[1] or P.lib.list[1].own then return out end
     for i = 1, #M.CHARACTER_THEMES do
         local t = M.CHARACTER_THEMES[i]
         if not P.lib.by_id[t.id] then out[#out + 1] = t.name end
@@ -220,8 +287,8 @@ end
 function M.missing_warning(P)
     local names = M.missing_themes(P)
     if #names == 0 then return nil end
-    return "Not extracted: " .. table.concat(names, ", ") .. ". They come from DMC5's latest update: "
-        .. "verify DMC5's files in Steam, then run the extractor again."
+    return "Not extracted: " .. table.concat(names, ", ") .. ". Verify DMC5's files in Steam (Bury the Light needs its latest "
+        .. "update; a DMC5 music mod can also be in the way), then run the extractor again."
 end
 
 function M.scan_all(P)
@@ -244,6 +311,7 @@ function M.new(cfg)
         lead = cfg.lead or M.LEAD,
         lib = { list = {}, by_id = {} },
         scan = { done = false },
+        own = { count = 0, skipped = 0, state = "ok" }, own_volume = 100,   -- the player's own songs (M.scan_own)
         theme = "random", pool = nil, volume = 70, riser_on = true, vol_dirty = true,
         follow = "monster", phase = 0,   -- phase-driven tracks: follow "monster" (M.set_phase) or "rank"
         last_random = nil,
@@ -281,9 +349,11 @@ function M.available(P)
 end
 
 -- the music group's gain: the volume setting (100 = unity, 200 = x2) times the track's makeup gain and head room
--- (see M.head_room); the plugin caps it at 4 (1.2.1) and its output limiter catches the sum
-function M.group_gain(volume, T)
+-- (see M.head_room); the plugin caps it at 16 (1.2.2; 4 before) and its output limiter catches the sum. An own song also
+-- takes the "Own songs volume" setting (100 = unity).
+function M.group_gain(volume, T, own_volume)
     local g = max(0.0, (tonumber(volume) or 100) / 100)
+    if T and T.own then g = g * max(0.0, (tonumber(own_volume) or 100) / 100) end
     if T then g = g * 10 ^ (((T.gain_db or 0) + (T.head_db or 0)) / 20) end
     return g
 end
@@ -292,6 +362,9 @@ end
 -- is Wilds' own battle music muted
 function M.can_play(P)
     if not (P.scan.done and #P.lib.list > 0 and M.available(P) == true) then return false end
+    -- 0.2.4: no clock = no sound device (the plugin keeps trying to open one): Wilds' own music stays
+    local okt, now = pcall(A(P).time)
+    if not okt or type(now) ~= "number" then return false end
     -- 2026-12-16 (0.2.1): not when the fixed track can't be built (or every installed one can't): Wilds' own music stays
     local bad = P.bad
     if bad and next(bad) ~= nil then
@@ -307,6 +380,8 @@ end
 function M.configure(P, v)
     local vol = v.music_volume
     if type(vol) == "number" and vol ~= P.volume then P.volume = vol; P.vol_dirty = true end
+    local ov = v.music_own_volume
+    if type(ov) == "number" and ov ~= P.own_volume then P.own_volume = ov; P.vol_dirty = true end
     P.riser_on = v.music_riser ~= false
     P.theme = v.music_theme or "random"
     P.pool = v.music_random_pool
@@ -448,7 +523,7 @@ end
 -- segment + stem dB, + the makeup gain) went above 0 dB was silently cut back (Nero lost 7 dB of its 9.5 dB makeup,
 -- the jukebox tracks all of it). Now every stem plays at its gain minus the track's head room (the highest stem gain,
 -- >= 0), so no voice passes 1.0, and the head room plus the makeup gain go on the music group, which mixes in float
--- (up to x4 in plugin 1.2.1; the output limiter catches the sum).
+-- (up to x16 in plugin 1.2.2; the output limiter catches the sum).
 function M.head_room(m)
     local nodes = m.nodes or {}
     local layer = -1e9
@@ -482,8 +557,60 @@ function M.head_room(m)
     return best > 0 and best or 0.0
 end
 
+-- The manifest of an own song, `dur` seconds long: one segment looped for ever, the same at every rank; the 5.3 s fade out
+-- after a fight and the 1.5 s one at a cart / quest end are those of DMC5's straight tracks.
+local function own_manifest(title, path, dur)
+    local ranks = {}
+    local names = { "SR_E", "SR_D", "SR_C", "SR_B", "SR_A", "SR_S", "SR_SS", "SR_SSS" }
+    for i = 1, 8 do ranks[names[i]] = 1 end
+    local function rule(dst, fade_ms)
+        return { src = { -1 }, dst = { dst }, src_sync = "Immediate", play_post_exit = true,
+            fade_out = { time_ms = fade_ms, offset_ms = fade_ms, curve = "Linear" }, fade_in = { time_ms = 0, offset_ms = 0 } }
+    end
+    return { format = "dhw-music-1", title = title, type = "straight", rank_names = names,
+        states = { pre_combat = 1, outro = 2, off = 2, silence = 3, combat_by_rank = ranks },
+        switch = { meter = { tempo = 120, beats_per_bar = 4 }, props = {}, rules = { rule(-1, 0), rule(2, 5300), rule(3, 1500) } },
+        nodes = {
+            ["1"] = { type = "playlist", items = { { item_id = 1, segment = 10, loop = 0 } } },
+            ["2"] = { type = "playlist", silent = true, items = {} },
+            ["3"] = { type = "playlist", silent = true, items = {} },
+            ["10"] = { type = "segment", entry_ms = 0, exit_ms = dur * 1000, duration_ms = dur * 1000, volume_db = M.OWN_DB,
+                stems = { { file = "song", path = path, volume_db = 0 } } },
+        } }
+end
+
+-- Loads the file (its length is only known then) and leaves the stream in P.streams for add_segment; nil + why if it can't play.
+local function load_own(P, e)
+    local a = A(P)
+    local name, path = "dhw_music/" .. e.id .. "/song", M.OWN_DIR .. "/" .. e.own
+    if not P.streams[name] then
+        local ok, res, msg = pcall(a.load_stream, name, path, M.VOICES)
+        P.stats.loads = P.stats.loads + 1
+        if not ok or res ~= true then return nil, "can't play your song " .. e.own .. ": " .. tostring(ok and msg or res) end
+        P.streams[name] = { refs = 0, loaded = true, failed = false, path = path }
+        P.nstreams = P.nstreams + 1
+    end
+    local ok, dur = pcall(a.length, name)
+    if not ok or type(dur) ~= "number" or not (dur >= M.OWN_MIN_S) then
+        pcall(a.unload, name)
+        P.streams[name] = nil; P.nstreams = P.nstreams - 1
+        return nil, "can't play your song " .. e.own .. ": its length is " .. (type(dur) == "number" and ("%.1f s"):format(dur) or "unknown")
+    end
+    return own_manifest(e.title, path, dur)
+end
+
 local function build_track(P, id)
-    local ok, m = pcall(P.load_json, M.DATA .. id .. "/manifest.json")
+    local e = P.lib.by_id[id]
+    local own = e ~= nil and e.own ~= nil
+    local ok, m
+    if own then
+        local why
+        m, why = load_own(P, e)
+        if not m then return nil, why end
+        ok = true
+    else
+        ok, m = pcall(P.load_json, M.DATA .. id .. "/manifest.json")
+    end
     if not ok or type(m) ~= "table" or type(m.nodes) ~= "table" or type(m.states) ~= "table" or type(m.switch) ~= "table" then
         return nil, "manifest of " .. id .. " missing or unreadable"
     end
@@ -492,7 +619,7 @@ local function build_track(P, id)
     local gain = tonumber(m.mix_gain_db) or 0.0
     if gain ~= gain then gain = 0.0 end
     gain = max(0.0, min(24.0, gain))
-    local T = { id = id, m = m, nodes = m.nodes, straight = track_type(m) == "straight", gain_db = gain,
+    local T = { id = id, m = m, own = own, nodes = m.nodes, straight = track_type(m) == "straight", gain_db = gain,
         head_db = M.head_room(m), stream_prefix = "dhw_music/" .. id .. "/", files_prefix = M.FILES .. id .. "/" }
     local st = m.states
     T.pre_key, T.outro_key, T.off_key, T.silence_key = ik(st.pre_combat), ik(st.outro), ik(st.off), ik(st.silence)
@@ -595,7 +722,7 @@ local function add_segment(P, L, segid, entry_abs, owner, fade_in)
     for i = 1, #stems do
         local st = stems[i]
         if st.file then
-            local sr = { name = T.stream_prefix .. st.file, path = T.files_prefix .. st.file,
+            local sr = { name = T.stream_prefix .. st.file, path = st.path or (T.files_prefix .. st.file),
                 base = 10 ^ ((base_db + (st.volume_db or 0)) / 20), curves = {}, ok = true }
             local function add(list)
                 for j = 1, #(list or {}) do
@@ -829,14 +956,21 @@ local function service_layer(P, L, now)
         if inst.state < 2 then
             local lead = inst.start - now
             if inst.state == 0 and lead <= M.LOAD_AHEAD then
-                local need = #inst.stems
-                if P.loads_left >= need or lead <= M.PLAN_AHEAD then
-                    P.loads_left = P.loads_left - need
-                    for k = 1, need do load_stem(P, inst.stems[k]) end
-                    inst.state = 1
+                -- a few stems a frame while there is time, the rest at once when it is due
+                local need, k = #inst.stems, inst.loaded or 0
+                while k < need and (P.loads_left > 0 or lead <= M.PLAN_AHEAD) do
+                    k = k + 1
+                    P.loads_left = P.loads_left - 1
+                    load_stem(P, inst.stems[k])
                 end
+                inst.loaded = k
+                if k == need then inst.state = 1 end
             end
-            if inst.state == 1 and lead <= M.PLAN_AHEAD then start_inst(P, inst, now) end
+            if inst.state == 1 and lead <= M.PLAN_AHEAD then
+                -- the clock is read again: loading just now took time, and every stem must get the same start
+                local okt, t2 = pcall(A(P).time)
+                start_inst(P, inst, okt and type(t2) == "number" and t2 or now)
+            end
         end
     end
 end
@@ -913,7 +1047,7 @@ end
 local function engage(P, resume_id)
     -- resume_id: a fight resuming after its outro (game.battle_signal's RESUME_S) keeps the track it had, even on Random
     local id = (resume_id and usable(P, resume_id)) and resume_id or M.pick_track(P)
-    if not id then P.err = "no music tracks found: run \"Extract DMC5 Music.bat\" from the DHW Music Extractor"; plog(P, "none", "music: " .. P.err); return false end
+    if not id then P.err = "no music tracks found: run \"Extract DMC5 Music.bat\" from the DHW Music Extractor, or put your own songs in reframework\\my_music"; plog(P, "none", "music: " .. P.err); return false end
     local T, why = build_track(P, id)
     if not T then
         -- 2026-12-16 (0.2.1): a track that can't be built is marked bad (once in the log) and one more pick is tried that
@@ -951,7 +1085,10 @@ local function apply_state(P, now, rank)
     if want == "pre" or want == "combat" then
         if not T then
             -- "combat" with nothing loaded only comes from a resume (a fresh fight starts with "pre")
-            if not engage(P, want == "combat" and P.resume_id or nil) then P.want, P.state = "off", "off"; return end
+            if not engage(P, want == "combat" and P.resume_id or nil) then
+                P.want, P.state, P.test = "off", "off", nil   -- (0.2.4) the test too: left on, it blocked later fights' music
+                return
+            end
             T = P.T
         end
         if want == "pre" then P.riser_latch = false end
@@ -1064,7 +1201,7 @@ function M.update(P, t, rank, gauge)
 
     if P.vol_dirty and (P.T or P.want ~= "off") then
         P.vol_dirty = false
-        pcall(a.set_group_volume, M.GROUP, M.group_gain(P.volume, P.T))
+        pcall(a.set_group_volume, M.GROUP, M.group_gain(P.volume, P.T, P.own_volume))
     end
     local test = P.test
     if test then

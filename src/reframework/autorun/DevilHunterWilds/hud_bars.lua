@@ -73,8 +73,14 @@ function M.init()
     end)
 end
 
--- every bar image loaded (the main script hides Wilds' bars only once ours can draw whole)
-function M.ready() return IM.ready("bars") end
+-- every bar image loaded (the main script hides Wilds' bars only once ours can draw whole). 0.2.5: none may be missing:
+-- a finished set with missing images counted as ready, so Wilds' bars were hidden and ours drew nothing
+function M.broken()
+    if not IM.ready("bars") then return false end
+    local _, missing = IM.counts("bars")
+    return missing > 0
+end
+function M.ready() return IM.ready("bars") and not M.broken() end
 
 function M.counts()
     local l1, m1 = IM.counts("bars")

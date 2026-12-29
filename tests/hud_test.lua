@@ -425,9 +425,31 @@ case("a failing draw disables the HUD after 3 errors, logging once", function()
     for _ = 1, 5 do hud.draw(view, nil, settings) end
     d2d.surface_size = orig
     check(#errors_logged == before + 1, "logged once: " .. (#errors_logged - before))
-    reset_calls(); draw_at(T0 + 5000)
+    local off = clock
+    reset_calls(); draw_at(off + 5)
     check(N == 0, "disabled: no draws")
+    check(hud.problem() and hud.problem():find("style rank", 1, true), "the menu says so")
+    -- 0.2.5: tried again after RETRY_S; still broken = off again after one error, not logged again
+    d2d.surface_size = function() error("boom") end
+    draw_at(off + hud.RETRY_S + 1)
+    d2d.surface_size = orig
+    check(#errors_logged == before + 1, "still logged once")
+    reset_calls(); draw_at(off + hud.RETRY_S + 5); check(N == 0, "off again")
+    draw_at(off + 2 * hud.RETRY_S + 3); reset_calls(); draw_at(off + 2 * hud.RETRY_S + 6)
+    check(N >= 1 and hud.problem() == nil, "working again: drawn, no message")
     hud.reenable()
+end)
+
+case("0.2.5: single errors spread over a session never switch the HUD off", function()
+    local orig = d2d.surface_size
+    local before = #errors_logged
+    for i = 1, 6 do
+        d2d.surface_size = function() error("once") end
+        draw_at(T0 + 5200 + i)
+        d2d.surface_size = orig
+        draw_at(T0 + 5200 + i + 0.5)
+    end
+    check(hud.problem() == nil and #errors_logged == before, "still on, nothing logged")
 end)
 
 case("register wires init and a draw that pulls the provider", function()

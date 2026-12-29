@@ -385,7 +385,10 @@ static IActivateAudioInterfaceCompletionHandlerVtbl g_h_vtbl = { h_qi, h_addref,
 typedef HRESULT(WINAPI* ActivateFn)(LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*,
                                     IActivateAudioInterfaceAsyncOperation**);
 
-/* One activation of a process-loopback IAudioClient. Fails with a message; never blocks longer than ~3 s. */
+static HANDLE g_stop_evt = NULL; /* set = the capture thread must end */
+
+/* One activation of a process-loopback IAudioClient. Fails with a message; never blocks longer than ~3 s, and (1.2.4) not
+ * once the thread was told to stop. */
 static int activate_client(IAudioClient** out, char* err, size_t errsz) {
     static ActivateFn fn = NULL;
     DhwActivationParams params;
@@ -394,7 +397,14 @@ static int activate_client(IAudioClient** out, char* err, size_t errsz) {
     IActivateAudioInterfaceAsyncOperation* op = NULL;
     HRESULT hr, act = E_FAIL;
     IUnknown* unk = NULL;
+    HANDLE waits[2];
+    DWORD w;
     *out = NULL;
+    if (g_force_fail == 2) { /* test: Windows never answers */
+        w = WaitForSingleObject(g_stop_evt, 3000);
+        snprintf(err, errsz, w == WAIT_OBJECT_0 ? "stopped" : "activation timed out (forced by test)");
+        return 0;
+    }
     if (g_force_fail) {
         snprintf(err, errsz, "activation refused (forced by test)");
         return 0;
@@ -436,8 +446,11 @@ static int activate_client(IAudioClient** out, char* err, size_t errsz) {
         h_release(&h->iface);
         return 0;
     }
-    if (WaitForSingleObject(h->evt, 3000) != WAIT_OBJECT_0) {
-        snprintf(err, errsz, "ActivateAudioInterfaceAsync timed out");
+    waits[0] = h->evt;
+    waits[1] = g_stop_evt;
+    w = WaitForMultipleObjects(2, waits, FALSE, 3000);
+    if (w != WAIT_OBJECT_0) {
+        snprintf(err, errsz, w == WAIT_OBJECT_0 + 1 ? "stopped" : "ActivateAudioInterfaceAsync timed out");
         IActivateAudioInterfaceAsyncOperation_Release(op);
         h_release(&h->iface);
         return 0;
@@ -464,12 +477,12 @@ static int activate_client(IAudioClient** out, char* err, size_t errsz) {
 
 /* ------------------------------------------------------------------------------------------------ capture thread */
 
-enum { ST_OFF = 0, ST_RUNNING = 1, ST_FAILED = 2 };
+enum { ST_OFF = 0, ST_RUNNING = 1, ST_FAILED = 2, ST_STARTING = 3 };
 
 static int g_state = ST_OFF;
 static char g_err[256] = "";
 static char g_fmt_desc[96] = "";
-static HANDLE g_thread = NULL, g_stop_evt = NULL, g_ready_evt = NULL;
+static HANDLE g_thread = NULL, g_ready_evt = NULL;
 static volatile LONG g_thread_done = 1;
 
 static void set_state(int st, const char* err) {
@@ -657,10 +670,55 @@ static void close_thread_handles(void) {
     }
 }
 
-/* Returns 1 if running afterwards. On failure the state is "failed" and `err` holds the reason. */
+/* Makes the events and the thread; the caller has cleaned up the previous one. */
+static int launch(char* err, size_t errsz, int state) {
+    unsigned tid_dummy;
+    g_stop_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_stop_evt || !g_ready_evt) {
+        close_thread_handles();
+        snprintf(err, errsz, "cannot create events");
+        set_state(ST_FAILED, err);
+        return 0;
+    }
+    set_state(state, "");
+    InterlockedExchange(&g_thread_done, 0);
+    g_thread = (HANDLE)_beginthreadex(NULL, 0, capture_thread, NULL, 0, &tid_dummy);
+    if (!g_thread) {
+        InterlockedExchange(&g_thread_done, 1);
+        close_thread_handles();
+        snprintf(err, errsz, "cannot start the capture thread");
+        set_state(ST_FAILED, err);
+        return 0;
+    }
+    return 1;
+}
+
+/* 1.2.4: starts the capture without waiting for it. Returns 1 when it runs or is on its way (the state goes "starting" ->
+ * "running" or "failed: ..."), 0 + reason when it can't be started now. */
+static int capture_begin(char* err, size_t errsz) {
+    int st;
+    cap_init_once();
+    EnterCriticalSection(&g_cs);
+    st = g_state;
+    LeaveCriticalSection(&g_cs);
+    if ((st == ST_RUNNING || st == ST_STARTING) && !g_thread_done) {
+        return 1;
+    }
+    if (g_thread) {
+        if (!g_thread_done && WaitForSingleObject(g_thread, 50) != WAIT_OBJECT_0) {
+            SetEvent(g_stop_evt);
+            snprintf(err, errsz, "the previous capture thread is still shutting down");
+            return 0;
+        }
+        close_thread_handles();
+    }
+    return launch(err, errsz, ST_STARTING);
+}
+
+/* Returns 1 if running afterwards. On failure the state is "failed" and `err` holds the reason. Blocks up to 5 s. */
 static int capture_start(char* err, size_t errsz) {
     int st;
-    unsigned tid_dummy;
     cap_init_once();
     EnterCriticalSection(&g_cs);
     st = g_state;
@@ -680,22 +738,7 @@ static int capture_start(char* err, size_t errsz) {
         }
         close_thread_handles();
     }
-    g_stop_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
-    g_ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!g_stop_evt || !g_ready_evt) {
-        close_thread_handles();
-        snprintf(err, errsz, "cannot create events");
-        set_state(ST_FAILED, err);
-        return 0;
-    }
-    set_state(ST_OFF, "");
-    InterlockedExchange(&g_thread_done, 0);
-    g_thread = (HANDLE)_beginthreadex(NULL, 0, capture_thread, NULL, 0, &tid_dummy);
-    if (!g_thread) {
-        InterlockedExchange(&g_thread_done, 1);
-        close_thread_handles();
-        snprintf(err, errsz, "cannot start the capture thread");
-        set_state(ST_FAILED, err);
+    if (!launch(err, errsz, ST_OFF)) {
         return 0;
     }
     if (WaitForSingleObject(g_ready_evt, 5000) != WAIT_OBJECT_0) {
@@ -753,6 +796,17 @@ static int l_capture_start(lua_State* L) {
     return 2;
 }
 
+static int l_capture_begin(lua_State* L) {
+    char err[256] = "";
+    if (capture_begin(err, sizeof err)) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    lua_pushstring(L, err);
+    return 2;
+}
+
 static int l_capture_stop(lua_State* L) {
     (void)L;
     capture_stop();
@@ -767,6 +821,8 @@ static int l_capture_state(lua_State* L) {
     st = g_state;
     if (st == ST_RUNNING) {
         snprintf(buf, sizeof buf, "running");
+    } else if (st == ST_STARTING) {
+        snprintf(buf, sizeof buf, "starting");
     } else if (st == ST_FAILED) {
         snprintf(buf, sizeof buf, "failed: %s", g_err);
     } else {
@@ -805,12 +861,13 @@ int dhw_capture_add_api(lua_State* L) {
         const char* name;
         lua_CFunction fn;
     } fns[] = { { "capture_start", l_capture_start },
+                { "capture_begin", l_capture_begin },
                 { "capture_stop", l_capture_stop },
                 { "capture_state", l_capture_state },
                 { "spectrum", l_spectrum } };
     int i;
     cap_init_once();
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         lua_pushcfunction(L, fns[i].fn);
         lua_setfield(L, -2, fns[i].name);
     }

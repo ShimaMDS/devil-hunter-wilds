@@ -147,5 +147,18 @@ do
     check(b.end_active == 0 and count(finish) == before, "Devil Trigger ending during a rebuild: no burst")
 end
 
+-- 0.2.5: a look that failed gets another chance at the next Devil Trigger, three times
+do
+    local a = DA.new()
+    local broken = setmetatable({}, { __index = function() error("no hunter object") end })
+    for i = 1, DA.MAX_FAILS do
+        DA.update(a, broken, true, true, 200.0 + i, "blue"); check(a.failed, "throw " .. i .. ": off")
+        DA.update(a, broken, true, true, 200.3 + i, "blue"); check(a.fails == i, "not tried again in the same Devil Trigger")
+        DA.update(a, broken, true, false, 200.5 + i, "blue")
+        check(a.failed == (i == DA.MAX_FAILS), "Devil Trigger over: another chance until the last throw")
+    end
+    DA.update(a, broken, false, false, 210.0, "blue"); check(not a.failed and a.fails == 0, "the setting clears it")
+end
+
 if fails > 0 then error(string.format("dt_aura_test: %d of %d cases failed", fails, n)) end
 print(string.format("dt_aura_test: %d cases ok", n))

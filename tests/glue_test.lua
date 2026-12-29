@@ -1120,6 +1120,13 @@ case("main: blocked hits are free: chip damage while guarding costs nothing unle
     a("app.Wp06Action.cGuard"); step(2); taken(); step(1)
     a("app.Wp06Action.cDamageSmall"); step(2)
     check(rank() < from, "the guard failed (damage reaction): pays")
+    -- 0.2.5: a roar or a tremor right after a blocked hit is not a failed guard
+    for _, r in ipairs({ "app.Wp06Action.cDamageEarStartS", "app.PlayerCommonAction.cDamageEarSmall", "app.Wp06Action.cDamageQuakeSS" }) do
+        from = climb()
+        a("app.Wp06Action.cGuard"); step(2); taken(); step(1); a(r); step(30)
+        eq(rank(), from, "blocked, then " .. r .. ": free")
+    end
+    eq(score.is_damage_reaction("app.Wp06Action.cDamageSmashFront"), true, "sent flying is one")
     from = climb()
     a("app.Wp06Action.cStab2"); step(2); taken(); step(1)
     check(rank() < from, "hit while attacking: pays at once")
@@ -1466,6 +1473,92 @@ case("game: Wilds' battle music: hook START / END, mute with Wilds' own END acti
     extra_singletons["app.SoundMusicManager"] = nil
     b.bm, b.act = nil, {}
     game.OUTRO_HOLD_S, game.RESUME_S = hold0, resume0
+end)
+
+case("0.2.5: a capture that always fails is given up; a slow old plugin after one try; the new plugin starts in the background", function()
+    local v = R.settings.v
+    local keep, clock = dhw_audio, os.clock
+    local n, st, now = 0, "off", 0.0
+    local function cycle() v.hud_fx_audio = false; step(2); v.hud_fx_audio = true end
+    local function spectrum(t) for i = 1, 16 do t[i] = 0.5 end return 0.5 end
+    -- plugin 1.2.3 and older, failing quickly
+    dhw_audio = { capture_start = function() n = n + 1; st = "failed: no"; return false, "no" end,
+        capture_stop = function() st = "off" end, capture_state = function() return st end, spectrum = spectrum }
+    cycle(); step(60 * 60 * 12)
+    eq(n, 5, "12 minutes: five tries, then given up")
+    cycle(); step(2); eq(n, 6, "the setting cycled: tried again")
+    -- the same, each call blocking for 5 s
+    os.clock = function() return now end
+    n = 0; dhw_audio.capture_start = function() n = n + 1; now = now + 5.0; return false, "did not start within 5 s" end
+    cycle(); step(60 * 60 * 3); eq(n, 1, "one slow failure is enough")
+    os.clock = clock
+    -- plugin 1.2.4
+    local begins = 0
+    n = 0; st = "off"
+    dhw_audio.capture_begin = function() begins = begins + 1; st = "starting"; return true end
+    cycle(); step(30); eq(begins, 1, "begun once while starting"); eq(n, 0, "the blocking call isn't used")
+    eq(R.core.view(R.s).spectrum, nil, "no spectrum yet")
+    st = "running"; step(2); check(R.core.view(R.s).spectrum ~= nil, "running: spectrum")
+    st = "failed: device gone"; step(2); eq(R.core.view(R.s).spectrum, nil, "lost: none")
+    step(60 * 11); check(begins == 2 and st == "starting", "begun again after 10 s")
+    st = "failed: timed out"; step(60 * 60 * 12 // 10)
+    v.hud_fx_audio = false; step(2); eq(st, "off", "setting off stops it")
+    v.hud_fx_audio = true
+    dhw_audio = keep
+    step(2)
+    for i = #logs, 1, -1 do if logs[i]:find("capture failed", 1, true) then table.remove(logs, i) end end
+end)
+
+-- every text the two menus draw, as one string
+local function menu_texts()
+    local real, t = imgui, {}
+    imgui = setmetatable({
+        text = function(s) t[#t + 1] = tostring(s) end,
+        tree_node = function() return true end, begin_window = function() return true end, button = function() return false end,
+        checkbox = function(_, x) return false, x end, combo = function(_, x) return false, x end,
+        slider_float = function(_, x) return false, x end, slider_int = function(_, x) return false, x end,
+    }, { __index = function() return function() return false end end })
+    for _, f in ipairs(ui_fns) do f() end
+    imgui = real
+    return table.concat(t, "\n")
+end
+
+case("0.2.5: the d2d plugin loaded but not drawing: logged once, said in the menu, gone when it draws again", function()
+    step(5); check(not menu_texts():find("WARNING", 1, true), "drawing: no warning")
+    local n = #logs
+    for _ = 1, 60 * 6 do now_t = now_t + 1 / 60; for _, f in ipairs(frame_fns) do f() end end
+    eq(#logs, n + 1, "one log line"); check(logs[#logs]:find("hasn't drawn", 1, true), logs[#logs])
+    check(menu_texts():find("WARNING: the HUD isn't being drawn", 1, true), "in the menu")
+    step(2); check(not menu_texts():find("WARNING", 1, true), "drawing again: gone")
+    now_t = now_t + 40; step(1)      -- a long load: no frames at all
+    check(not R.d2d_watch.stuck, "a load isn't a plugin that stopped")
+    table.remove(logs)
+end)
+
+case("0.2.5: bar images missing: Wilds' bars stay, hidden view or not, and the menu says which", function()
+    local S, IM = R.settings, package.loaded["DevilHunterWilds.images"]
+    local total = IM.missing_total
+    S.v.bars_on = true; step(5); check(FBG.hidden, "fine: Wilds' bars hidden")
+    FHB.ready, FHB.broken = function() return false end, function() return true end
+    IM.missing_total = function() return 482, "DevilHunterWilds\\bars\\cell\\cell_empty.png" end
+    step(30); check(not FBG.hidden, "broken: Wilds' bars are back")
+    local hides = FBG.hides
+    step(300); eq(FBG.hides, hides, "and never hidden again")
+    local t = menu_texts()
+    check(t:find("482 HUD image(s) are missing", 1, true) and t:find("cell_empty.png", 1, true) and t:find("own health bars stay", 1, true), "menu: " .. t:sub(1, 300))
+    FHB.ready, FHB.broken, IM.missing_total = nil, nil, total
+    step(5); check(FBG.hidden, "images there: ours again")
+    S.v.bars_on = false; step(5)
+    FBG.hides, FBG.restores = 0, 0      -- the watchdog case below counts from here
+end)
+
+case("0.2.5: without an audio plugin the announcer's message is readable", function()
+    local A = require("DevilHunterWilds.announcer")
+    local a = A.new({})
+    a.load = nil
+    A.configure(a, "vergil", 80, true)
+    check(a.err:find("DevilHunterWildsAudio.dll isn't loaded", 1, true), a.err)
+    A.configure(a, "off", 80, true)
 end)
 
 case("main: no allocation in the idle frame loop", function()

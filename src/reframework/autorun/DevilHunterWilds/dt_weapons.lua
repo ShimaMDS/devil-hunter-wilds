@@ -431,7 +431,8 @@ function M.new()
     local s = {
         running = false, wp = nil,         -- which weapon's effect runs now
         w = {},                            -- per-weapon state
-        failed = {},                       -- a weapon that threw: off until its switch is cycled
+        failed = {},                       -- a weapon that threw: off until Devil Trigger ends
+        fails = {},                        -- (0.2.5) its throws: after MAX_FAILS off until its switch is cycled
         prev = {}, ctx_n = 0,              -- last bonus counts (per kind)
         t = 0.0,                           -- our own clock (sum of dt)
         wh_addr = nil, wh_ok = false,      -- the handling object last type-checked
@@ -466,8 +467,10 @@ function M.stop(s)
     s.running, s.wp = false, nil
 end
 
+M.MAX_FAILS = 3
 local function fail(s, id, err)
     s.failed[id] = true
+    s.fails[id] = (s.fails[id] or 0) + 1
     s.err = (M.SHORT[id] or "?") .. ": " .. tostring(err)
     clear_gate(s.gate)
     if log and log.error then log.error("[DHW] Devil Trigger weapon effect (" .. tostring(M.NAMES[id]) .. ") disabled: " .. tostring(err)) end
@@ -529,7 +532,11 @@ function M.update(s, hunter, wh, wp, on, dt, bonus, v, action)
     if not want then
         if s.running then M.stop(s) end
         sync_events(s, bonus)
-        if v and not v.dt_wp_on then for id in pairs(s.failed) do s.failed[id] = nil end end
+        local off = v ~= nil and not v.dt_wp_on
+        for id in pairs(s.failed) do
+            if off then s.fails[id] = nil end
+            if (s.fails[id] or 0) < M.MAX_FAILS then s.failed[id] = nil end
+        end
         return
     end
     if not wh then
@@ -543,7 +550,7 @@ function M.update(s, hunter, wh, wp, on, dt, bonus, v, action)
         return
     end
     if not v[M.SETTING[wp]] then
-        s.failed[wp] = nil
+        s.failed[wp], s.fails[wp] = nil, nil
         if s.running then M.stop(s) end
         sync_events(s, bonus)
         return

@@ -50,13 +50,22 @@ M.RISER_REARM = { nero = "marker", v = "marker", vm = "marker", dante = "curve_o
 -- taken for Silver Bullet (Mission 20, which runs in boss mode), but it is Vergil's rank-driven Bury the Light (the user,
 -- by ear; Mission 20 played event 3630513554, not play_vm_battle 874472278), so it is a normal rank theme now.
 M.THEME_MODE = {}
--- Rank-driven themes outside FOUR that are still labelled "<character> - <title>"
-M.CHARACTER_LABEL = { vm = true }
+-- The real names of DMC5's Special Edition jukebox tracks, by the manifest's event. Extractor versions up to 0.1.2 (and the
+-- music pack 1.1) named them one place off: DMC5's track list has Bury the Light there, but the jukebox events don't (it
+-- only exists as the rank-driven play_vm_battle). Matched 2026-12-29 against the official soundtrack "Vergil's Rebirth
+-- Sound Selection" (chroma match 0.91-0.99, every other song below 0.52). The ids (folder names) keep their old, wrong
+-- names, so installed tracks and saved settings stay valid: id `vergil` IS Vergil Battle-1.
+M.EVENT_NAME = {
+    play_jukebox_13_battle = { "Vergil Battle-1", "Devil May Cry 3 SE / Vergil combat music" },            -- vergil
+    play_jukebox_14_battle = { "Beowulf Battle", "Devil May Cry 3 / Beowulf fight" },                      -- dmc3se_vergil_battle_1
+    play_jukebox_15_battle = { "Let's Just See", "Devil May Cry 4 SE / Vergil's arrival to Fortuna" },     -- dmc3_beowulf_battle
+    play_jukebox_16_battle = { "Devils Never Cry HR/HM Ver.", "Devil May Cry 5 SE / HR/HM album version" }, -- dmc4se_lets_just_see
+}
 -- The character in those labels, by track id (2026-12-16, 0.2.1): the manifest's `character` is DMC5's battle-track text
 -- (the extractor's manifest-format.md: "DMC5 / Nero combat", "Devil May Cry 5 SE / Vergil combat music"), not a name.
 -- Extractions before the extractor's current version happened to store plain names, so the menu read "Nero - Devil
 -- Trigger" for them but "DMC5 / Nero combat - Devil Trigger" for fresh ones.
-M.CHARACTER_NAME = { nero = "Nero", dante = "Dante", v = "V", vergil = "Vergil", vm = "Vergil" }
+M.CHARACTER_NAME = { nero = "Nero", dante = "Dante", v = "V", vm = "Vergil" }
 -- Phase-driven tracks (manifest "phase_driven": Silver Bullet, DMC5's Mission 20 boss music: three sections, no RTPC
 -- layers, no riser). The manifest maps ranks to sections (E-A opening, S Devil Trigger, SS / SSS rush), so following the
 -- style rank needs nothing new; following the monster (setting music_phase_follow = "monster") replaces the rank with
@@ -77,14 +86,13 @@ M.P_RISE = 1.0
 M.P_FALL = 2.0
 M.RISER_WAIT_LOW = true
 M.DROP_HOLD = 5.5
-M.FOUR = { "nero", "dante", "v", "vergil" }
-M.KNOWN = { "nero", "dante", "v", "vergil", "vm", "silver_bullet",
+M.FOUR = { "nero", "dante", "v", "vm" }
+M.KNOWN = { "nero", "dante", "v", "vm", "silver_bullet",
     "dmc1_public_enemy", "dmc1_ultra_violet", "dmc1_lock_and_load", "dmc2_fire_away", "dmc2_wings_of_the_guardian",
     "dmc2_shoot_the_works", "dmc3_battle_1", "dmc3_vergil_battle_2", "dmc3_devils_never_cry", "dmc4_the_time_has_come",
-    "dmc4_lock_and_load_blackened", "dmc4_sworn_through_swords", "dmc3se_vergil_battle_1", "dmc3_beowulf_battle",
+    "dmc4_lock_and_load_blackened", "dmc4_sworn_through_swords", "vergil", "dmc3se_vergil_battle_1", "dmc3_beowulf_battle",
     "dmc4se_lets_just_see" }
--- Tracks a DMC5 install can hold (4 character themes + Vergil's rank-driven Bury the Light + 15 jukebox tracks). DMC5's track list also names
--- jukebox 17, "DEVILS NEVER CRY" HR/HM Ver., but no DMC5 bank holds it, so it is never counted as missing.
+-- Tracks a DMC5 install can hold: 4 character themes, Silver Bullet and 16 jukebox tracks.
 M.KNOWN_COUNT = #M.KNOWN
 local REQUIRED = { "time", "load_stream", "unload", "play_at", "stop_at", "set_voice_volume", "set_group_volume" }
 
@@ -105,8 +113,8 @@ local function truthy(v) return v == true or (type(v) == "number" and v ~= 0) en
 
 -- ------------------------------------------------------------------ library
 
-local function game_tag(m)
-    local ch = type(m.character) == "string" and m.character or ""
+local function game_tag(ch)
+    ch = type(ch) == "string" and ch or ""
     local prefix = ch:match("^(.-) / ")
     if not prefix then return "DMC5" end
     if prefix == "Devil May Cry" then return "DMC1" end
@@ -128,9 +136,11 @@ end
 local function entry_of(id, m)
     local title = type(m.title) == "string" and m.title or id
     local typ = track_type(m)
-    local game = game_tag(m)
+    local real = type(m.source) == "table" and M.EVENT_NAME[m.source.event]
+    if real then title = real[1] end
+    local game = game_tag(real and real[2] or m.character)
     local label
-    if is_four(id) or M.CHARACTER_LABEL[id] then
+    if is_four(id) then
         label = (M.CHARACTER_NAME[id] or (type(m.character) == "string" and m.character) or id) .. " - " .. title
     else label = title .. " (" .. game .. ")" end
     return { id = id, title = title, type = typ, game = game, jukebox = m.jukebox, label = label }
@@ -256,13 +266,12 @@ function M.scan_step(P)
 end
 
 -- The character themes, with the names players know. Checked on a real DMC5 install 2026-12-22: Devil Trigger, Subhuman and
--- Crimson Cloud are in the base game's pak; only the two Bury the Light versions need the latest update (patch_005).
+-- Crimson Cloud are in the base game's pak; only Bury the Light needs the latest update (patch_005).
 M.CHARACTER_THEMES = {
     { id = "nero", name = "Devil Trigger" },
     { id = "dante", name = "Subhuman" },
     { id = "v", name = "Crimson Cloud" },
-    { id = "vm", name = "Bury the Light (Vergil, rank-driven)" },
-    { id = "vergil", name = "Bury the Light (Vergil)" },
+    { id = "vm", name = "Bury the Light (Vergil)" },
 }
 
 -- Names of the character themes that are not installed ({} until the scan is done, or when nothing is extracted at all:
@@ -315,7 +324,8 @@ function M.new(cfg)
         theme = "random", pool = nil, volume = 70, riser_on = true, vol_dirty = true,
         follow = "monster", phase = 0,   -- phase-driven tracks: follow "monster" (M.set_phase) or "rank"
         last_random = nil,
-        bad = {},                    -- 0.2.1: track ids whose manifest couldn't be built (skipped by pick_track)
+        bad = {},                    -- 0.2.1: track ids whose manifest couldn't be built (skipped by pick_track); 0.2.5: or whose audio can't be loaded
+        ghosts = {},                 -- (0.2.5) layers of a replaced track, fading out
         T = nil, music = nil, riser = nil,
         state = "off", want = "off", test = nil,
         p = 0.0, rank = 0, rtpc_t = -1e9, rtpc_p = -1.0,
@@ -376,6 +386,31 @@ function M.can_play(P)
     return true
 end
 
+-- (0.2.5) for the menu, under Theme: why no music of ours would play although it is switched on; nil = it would
+function M.problem(P)
+    if not P.scan.done then return nil end
+    local ok, why = M.available(P)
+    if not ok then return why .. ".\nClose the game and copy reframework\\plugins from the download again." end
+    if #P.lib.list == 0 then return "no tracks found. Run the DHW Music Extractor, or put songs in reframework\\my_music." end
+    if M.can_play(P) then return nil end
+    local okt, now = pcall(A(P).time)
+    if not okt or type(now) ~= "number" then return "no sound device could be opened." end
+    local e = P.theme ~= "random" and P.lib.by_id[P.theme] or nil
+    return (e and (tostring(e.label or e.title or e.id) .. " can't be played.") or "none of the tracks can be played.")
+        .. "\nIts files are missing or damaged: run the DHW Music Extractor again (your own song: check the file)."
+end
+
+-- (0.2.5) the chosen theme isn't installed: a random one plays
+function M.theme_missing(P)
+    return P.scan.done and #P.lib.list > 0 and P.theme ~= "random" and P.lib.by_id[P.theme] == nil
+end
+
+-- tracks marked bad get another chance (another theme chosen, or Play in the menu)
+local function clear_bad(P)
+    for id in pairs(P.bad or {}) do P.logged["build:" .. id] = nil end
+    P.bad = {}
+end
+
 -- the settings the player cares about (settings.v); cheap, call every frame
 function M.configure(P, v)
     local vol = v.music_volume
@@ -383,7 +418,8 @@ function M.configure(P, v)
     local ov = v.music_own_volume
     if type(ov) == "number" and ov ~= P.own_volume then P.own_volume = ov; P.vol_dirty = true end
     P.riser_on = v.music_riser ~= false
-    P.theme = v.music_theme or "random"
+    local th = v.music_theme or "random"
+    if th ~= P.theme then P.theme = th; if P.bad and next(P.bad) ~= nil then clear_bad(P) end end
     P.pool = v.music_random_pool
     P.follow = (v.music_phase_follow == "rank") and "rank" or "monster"
 end
@@ -964,7 +1000,14 @@ local function service_layer(P, L, now)
                     load_stem(P, inst.stems[k])
                 end
                 inst.loaded = k
-                if k == need then inst.state = 1 end
+                if k == need then
+                    inst.state = 1
+                    if need > 0 and L.name == "music" then   -- (0.2.5) nothing of this segment could be loaded: M.update drops the track
+                        local any = false
+                        for s = 1, need do if inst.stems[s].ok then any = true; break end end
+                        if not any then L.T.broken = true end
+                    end
+                end
             end
             if inst.state == 1 and lead <= M.PLAN_AHEAD then
                 -- the clock is read again: loading just now took time, and every stem must get the same start
@@ -1069,8 +1112,67 @@ local function engage(P, resume_id)
     if P.riser then P.riser.node = T.riser_off end   -- DMC5 starts with the riser silent: coming in later gets the 2 s fade-in rule
     P.err = ""
     P.riser_latch = false
-    plog(P, nil, "music: track " .. id .. " (" .. (T.m.title or "?") .. ", " .. (T.straight and "straight" or "dynamic") .. ")")
+    plog(P, nil, "music: track " .. id .. " (" .. ((P.lib.by_id[id] or {}).title or T.m.title or "?") .. ", " .. (T.straight and "straight" or "dynamic") .. ")")
     return true
+end
+
+-- one layer: what hasn't started is dropped, what sounds fades out over fade_s (0 = cut)
+local function fade_layer(P, L, now, fade_s)
+    local q = L.queue
+    local n, j = #q, 0
+    for i = 1, n do
+        local inst = q[i]
+        if inst.state < 2 then drop_inst(P, inst, now)
+        else
+            set_cut(P, inst, now + fade_s, fade_s > 0 and fade_s or nil)
+            j = j + 1; q[j] = inst
+        end
+    end
+    for i = j + 1, n do q[i] = nil end
+    L.node, L.cursor = nil, nil
+end
+
+-- (0.2.5) The track gives way to another one: its layers fade out in P.ghosts while the next engages.
+M.SWAP_FADE_S = 1.5     -- as DMC5's own cut at a cart / quest end
+local function retire(P, now, fade_s)
+    P.ghost_gain = M.group_gain(P.volume, P.T, P.own_volume)
+    for i = 1, 2 do
+        local L = (i == 1) and P.music or P.riser
+        if L then
+            fade_layer(P, L, now, fade_s)
+            if #L.queue > 0 then P.ghosts[#P.ghosts + 1] = L end
+        end
+    end
+    P.T, P.music, P.riser = nil, nil, nil
+    P.drop_at = nil
+end
+
+-- the group's gain belongs to the new track now: the fading voices are scaled so they don't jump in level
+local function match_ghosts(P)
+    local g = M.group_gain(P.volume, P.T, P.own_volume)
+    if g <= 0 or not P.ghost_gain then return end
+    local k = P.ghost_gain / g
+    for _, L in ipairs(P.ghosts) do
+        for _, inst in ipairs(L.queue) do
+            for _, sr in ipairs(inst.stems) do
+                if sr.handle and sr.last then
+                    sr.last = min(1.0, sr.last * k)
+                    pcall(A(P).set_voice_volume, sr.handle, sr.last)
+                end
+            end
+        end
+    end
+end
+
+local function service_ghosts(P, now)
+    local gs = P.ghosts
+    local n, j = #gs, 0
+    for i = 1, n do
+        local L = gs[i]
+        service_layer(P, L, now)
+        if #L.queue > 0 then j = j + 1; gs[j] = L end
+    end
+    for i = j + 1, n do gs[i] = nil end
 end
 
 local function layers_empty(P)
@@ -1082,6 +1184,18 @@ end
 local function apply_state(P, now, rank)
     local want = P.want
     local T = P.T
+    if want == "pre" and T and (P.state == "outro" or P.state == "off") then
+        -- (0.2.5) a new fight while the last one's track still ends: it gets its own pick (a new Random one, or the theme
+        -- changed meanwhile). The same track again restarts with its own rules below, as before.
+        local id = M.pick_track(P)
+        if not id then P.want = P.state; return end      -- nothing playable: the old track just ends
+        if id ~= T.id then
+            retire(P, now, M.SWAP_FADE_S)
+            if not engage(P, id) then P.want, P.state, P.test = "off", "off", nil; return end
+            match_ghosts(P)
+            T = P.T
+        end
+    end
     if want == "pre" or want == "combat" then
         if not T then
             -- "combat" with nothing loaded only comes from a resume (a fresh fight starts with "pre")
@@ -1126,6 +1240,7 @@ function M.end_battle(P)
 end
 
 function M.test_start(P)
+    if P.bad and next(P.bad) ~= nil then clear_bad(P) end   -- (0.2.5) Play tries a broken track again
     P.test = { t0 = nil }
     P.want = "pre"
 end
@@ -1143,21 +1258,9 @@ function M.stop_all(P, fade_s)
     if not ok or type(now) ~= "number" then now = 0.0 end
     fade_s = fade_s or 0.0
     for _, L in ipairs({ P.music or false, P.riser or false }) do
-        if L then
-            local q = L.queue
-            local n, j = #q, 0
-            for i = 1, n do
-                local inst = q[i]
-                if inst.state < 2 then drop_inst(P, inst, now)
-                else
-                    set_cut(P, inst, now + fade_s, fade_s > 0 and fade_s or nil)
-                    j = j + 1; q[j] = inst
-                end
-            end
-            for i = j + 1, n do q[i] = nil end
-            L.node, L.cursor = nil, nil
-        end
+        if L then fade_layer(P, L, now, fade_s) end
     end
+    for i = 1, #P.ghosts do fade_layer(P, P.ghosts[i], now, fade_s) end
 end
 
 -- script reset: stop and unload at once
@@ -1169,16 +1272,17 @@ function M.shutdown(P)
     end
     P.streams, P.nstreams = {}, 0
     P.T, P.music, P.riser = nil, nil, nil
+    P.ghosts = {}
 end
 
 function M.busy(P)
-    return P.T ~= nil or P.want ~= "off" or P.test ~= nil
+    return P.T ~= nil or P.want ~= "off" or P.test ~= nil or #P.ghosts > 0
 end
 
 -- ------------------------------------------------------------------ the frame
 
 function M.update(P, t, rank, gauge)
-    if P.T == nil and P.want == "off" then return end
+    if P.T == nil and P.want == "off" and #P.ghosts == 0 then return end
     local ok_av = M.available(P)
     if not ok_av then P.want, P.state, P.test = "off", "off", nil; return end
     local a = A(P)
@@ -1209,6 +1313,7 @@ function M.update(P, t, rank, gauge)
         if P.want == "pre" and P.state == "pre" and t - test.t0 >= M.TEST_COMBAT_AFTER then P.want = "combat" end
     end
     if P.T and P.T.phase_driven and P.follow == "monster" then rank = M.PHASE_RANK[P.phase] or 0 end
+    if #P.ghosts > 0 then service_ghosts(P, now) end
     if P.want ~= P.state then apply_state(P, now, rank) end
     local T = P.T
     if not T then return end
@@ -1269,6 +1374,19 @@ function M.update(P, t, rank, gauge)
     fill(P, ML, now)
     service_layer(P, ML, now)
     if RL then fill(P, RL, now); service_layer(P, RL, now) end
+    if T.broken then
+        -- (0.2.5) its audio can't be loaded: marked bad like a track that can't be built. Random picks another one next frame;
+        -- a fixed theme leaves the fight to Wilds' own music (can_play is false now). Before, both stayed silent.
+        P.bad = P.bad or {}
+        P.bad[T.id] = true
+        plog(P, "build:" .. T.id, "music: the audio files of " .. T.id .. " can't be loaded (" .. P.err .. "): track skipped")
+        local again = P.state == "pre" or P.state == "combat"
+        retire(P, now, 0.5)
+        P.resume_id = nil
+        P.state = "off"
+        if not again then P.want = "off" end
+        return
+    end
     if now - P.rtpc_t >= M.RTPC_PERIOD or abs(pa - P.rtpc_p) > M.RTPC_DELTA then
         P.rtpc_t, P.rtpc_p = now, pa
         if not T.straight then

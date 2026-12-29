@@ -92,6 +92,36 @@ for _, l in ipairs({ "Style##dhw_style", "HUD##dhw_hud", "Sound##dhw_sound", "Tu
     check(seen[l], "window row: " .. l)
 end
 
+-- 0.2.5: why no music will play, right under Theme; the HUD warning at the top of both menus
+do
+    local function texts(fn)
+        local a = #labels
+        fn(S, ui)
+        local t = {}
+        for i = a + 1, #labels do t[#t + 1] = labels[i] end
+        return "\n" .. table.concat(t, "\n") .. "\n"
+    end
+    S.win_open = true
+    S.v.enabled, S.v.music_on = true, false
+    local t = texts(settings.draw_window)
+    check(t:find('\nTheme\ntext:No DMC5 music will play: tick "Play DMC5 battle music" above.', 1, true), "music off: said under Theme")
+    check(not t:find("WARNING", 1, true), "no HUD warning when all is well")
+    S.v.music_on = true
+    check(not texts(settings.draw_window):find("No DMC5 music will play", 1, true), "music on, no problem: nothing")
+    ui.music.problem = function() return "no sound device could be opened." end
+    check(texts(settings.draw_window):find("will play: no sound device", 1, true), "music on, a problem: the reason")
+    S.v.enabled = false
+    check(texts(settings.draw_window):find("the mod is turned off", 1, true), "mod off: said")
+    S.v.enabled, ui.music.problem = true, nil
+    ui.music.theme_missing = function() return true end
+    check(texts(settings.draw_window):find("isn't installed, so a random one", 1, true), "a theme that isn't installed: said")
+    ui.music.theme_missing = nil
+    ui.notice = function() return "no d2d." end
+    check(texts(settings.draw_window):find("WARNING: no d2d.", 1, true), "HUD warning in the window")
+    check(texts(settings.draw_menu):find("WARNING: no d2d.", 1, true), "HUD warning in REFramework's menu")
+    ui.notice = nil
+end
+
 -- every saved setting has a row, except the ones drawn by custom rows (keys captured in game) or hidden on purpose
 local src = io.open("src/reframework/autorun/DevilHunterWilds/settings.lua"):read("a")
 local missing = {}
@@ -100,7 +130,7 @@ for k in pairs(settings.DEFAULTS) do
 end
 table.sort(missing)
 -- (dt_key / dt_pad_combo are captured in game; since 2026-12-16 the "no button set" line reads them as S.v.<key>)
-check(table.concat(missing, ",") == "menu_key,turbo_monster_mp_off",
+check(table.concat(missing, ",") == "menu_key,music_names,turbo_monster_mp_off",
     "settings without a row: " .. table.concat(missing, ", "))
 
 -- text sizes: REFramework's 16 px scaled by the screen height (1440p -> 21), headings and title larger

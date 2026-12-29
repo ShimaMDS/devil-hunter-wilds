@@ -245,7 +245,7 @@ end
 
 case("library: scan finds the known ids, sorted in the known order; glob results are used when given", function()
     local env = stub_lib()
-    eq(#env.P.lib.list, 21, "21 known tracks"); eq(env.P.lib.list[1].id, "nero", "Nero first"); eq(env.P.lib.list[5].id, "vm", "Vergil's rank-driven Bury the Light fifth")
+    eq(#env.P.lib.list, 21, "21 known tracks"); eq(env.P.lib.list[1].id, "nero", "Nero first"); eq(env.P.lib.list[4].id, "vm", "Bury the Light fourth")
     check(env.P.scan.done, "scan done")
     local probes = {}
     local env2 = new_env({ load_json = function(rel) probes[#probes + 1] = rel; return { format = "dhw-music-1", title = "X", nodes = {}, states = {} } end })
@@ -282,7 +282,7 @@ case("own songs: listed after DMC5's tracks with ids the settings keep; other fi
     end
     local v = settings.sanitize({ music_theme = pool[1], music_random_pool = pool })
     eq(v.music_theme, pool[1], "saved as the theme"); eq(#v.music_random_pool, 5, "saved in the pool")
-    eq(#music.missing_themes(env.P), 4, "with DMC5 tracks the missing-theme hint stays")
+    eq(#music.missing_themes(env.P), 3, "with DMC5 tracks the missing-theme hint stays")
     eq(#music.missing_themes(own_env({ "b.mp3" }).P), 0, "only own songs: no hint about DMC5")
 end)
 
@@ -424,6 +424,125 @@ case("0.2.1: an outro is ignored unless a fight is on (cart / quest end, silence
     music.set_battle(P, "outro"); eq(P.want, "outro", "an outro after combat")
 end)
 
+-- ------------------------------------------------------------------ 0.2.5: a new fight over a fading track; missing audio
+-- two small straight tracks that need no extracted files
+local function mini_env(opts)
+    opts = opts or {}
+    local function man(id)
+        local function rule(dst, ms) return { src = { -1 }, dst = { dst }, src_sync = "Immediate", play_post_exit = true,
+            fade_out = { time_ms = ms, offset_ms = ms, curve = "Linear" }, fade_in = { time_ms = 0, offset_ms = 0 } } end
+        local ranks = {}
+        for _, n in ipairs({ "SR_E", "SR_D", "SR_C", "SR_B", "SR_A", "SR_S", "SR_SS", "SR_SSS" }) do ranks[n] = 1 end
+        return { format = "dhw-music-1", title = "T " .. id, type = "straight", mix_gain_db = id == "dante" and 6 or 0,
+            states = { pre_combat = 1, outro = 2, off = 2, silence = 3, combat_by_rank = ranks },
+            switch = { meter = { tempo = 120, beats_per_bar = 4 }, props = {}, rules = { rule(-1, 0), rule(2, 5300), rule(3, 1500) } },
+            nodes = { ["1"] = { type = "playlist", items = { { item_id = 1, segment = 10, loop = 0 } } },
+                ["2"] = { type = "playlist", silent = true, items = {} }, ["3"] = { type = "playlist", silent = true, items = {} },
+                ["10"] = { type = "segment", entry_ms = 0, exit_ms = 60000, duration_ms = 60000, volume_db = -6,
+                    stems = { { file = "audio/" .. id .. "_main.flac", volume_db = 0 }, { file = "audio/" .. id .. "_two.flac", volume_db = 0 } } } } }
+    end
+    opts.load_json = function(rel)
+        local id = rel:match("music/([^/]+)/manifest.json")
+        return (id == "nero" or id == "dante" or id == "v") and man(id) or nil
+    end
+    local env = new_env(opts)
+    music.scan_all(env.P)
+    local real = env.api.load_stream
+    env.gone = {}      -- file name patterns that can't be loaded
+    env.api.load_stream = function(name, path, voices)
+        for pat in pairs(env.gone) do if path:find(pat, 1, true) then return false, "file not found" end end
+        return real(name, path, voices)
+    end
+    return env
+end
+
+case("0.2.5: a new fight while the old track ends plays the new theme at once; the old one fades out and is released", function()
+    for _, wait in ipairs({ 0.5, 2.0, 4.5 }) do
+        local env = mini_env(); local P = env.P
+        env.events = { { 0.0, "pre", 0, 0 }, { 4.0, "combat", 0, 0 }, { 20.0, "outro" } }
+        run_until(env, 20.0 + wait)
+        eq(P.T.id, "nero", "the old track still ends")
+        local old = env.api.handles[1]
+        music.configure(P, { music_theme = "dante", music_volume = 100 })
+        music.set_battle(P, "pre")
+        run_until(env, 20.1 + wait)
+        eq(P.T.id, "dante", "new theme after " .. wait .. " s"); eq(P.state, "pre", "from the top")
+        eq(#handles_of(env, "dante_main"), 1, "it plays")
+        check(old.stop and old.stop <= 20.1 + wait + music.SWAP_FADE_S and old.stop_fade > 0, "the old one fades, no cut")
+        near(old.vol, 10 ^ (-12 / 20), 0.001, "6 dB more gain on the group: the fading voice is 6 dB lower, so no jump")
+        run_until(env, 24.0 + wait)
+        eq(#P.ghosts, 0, "nothing left of it"); eq(P.nstreams, 2, "only the new track's files are open")
+        eq(env.api.loaded["dhw_music/nero/audio/nero_main.flac"], nil, "unloaded")
+        eq(env.api.bad_play, 0, "no play without a stream"); eq(env.api.hard_stops, nil, "no hard stop")
+    end
+end)
+
+case("0.2.5: Random picks a new track there; a resumed fight and an unchanged theme keep theirs", function()
+    local env = mini_env({ theme = "random" }); local P = env.P
+    P.pool = { "nero", "dante" }
+    env.events = { { 0.0, "pre", 0, 0 }, { 4.0, "combat", 0, 0 }, { 10.0, "outro" } }
+    run_until(env, 12.0)
+    local first = P.T.id
+    music.set_battle(P, "combat"); run_until(env, 13.0); eq(P.T.id, first, "the same fight resumes: same track")
+    music.set_battle(P, "outro"); run_until(env, 14.0)
+    music.set_battle(P, "pre"); run_until(env, 15.0); check(P.T.id ~= first, "a new fight: another pick")
+    local e2 = mini_env(); local Q = e2.P
+    e2.events = { { 0.0, "pre", 0, 0 }, { 10.0, "outro" }, { 12.0, "pre" } }
+    run_until(e2, 13.0)
+    eq(Q.T.id, "nero", "the same theme"); eq(#Q.ghosts, 0, "no swap"); eq(Q.state, "pre", "starts again")
+end)
+
+case("0.2.5: stop_all and shutdown during a swap leave nothing behind", function()
+    for _, how in ipairs({ "stop", "shutdown" }) do
+        local env = mini_env(); local P = env.P
+        env.events = { { 0.0, "pre", 0, 0 }, { 10.0, "outro" } }
+        run_until(env, 11.0); P.theme = "dante"; music.set_battle(P, "pre"); run_until(env, 11.2)
+        eq(#P.ghosts, 1, "fading"); check(music.busy(P), "busy")
+        if how == "stop" then music.stop_all(P, 0.3); run_until(env, 14.0) else music.shutdown(P) end
+        eq(P.nstreams, 0, how .. ": streams released"); eq(next(env.api.loaded), nil, how .. ": all unloaded"); check(not music.busy(P), how .. ": idle")
+    end
+end)
+
+case("0.2.5: a track whose audio files are gone: fixed = Wilds' own music and a reason in the menu; Random = another one", function()
+    local env = mini_env(); local P = env.P
+    env.gone.nero_ = true
+    check(music.can_play(P) and music.problem(P) == nil, "not known before the first try")
+    music.set_battle(P, "pre"); run_until(env, 1.0)
+    check(P.T == nil and not music.can_play(P), "given up: Wilds' music isn't muted"); eq(P.state, "off", "off"); eq(P.want, "off", "off for good")
+    check(music.problem(P):find("can't be played", 1, true), "the menu's reason: " .. tostring(music.problem(P)))
+    local n = 0
+    for _, l in ipairs(env.logs) do if l:find("track skipped", 1, true) then n = n + 1 end end
+    eq(n, 1, "one log line")
+    env.gone = {}
+    music.test_start(P); run_until(env, 2.0); eq(P.T and P.T.id, "nero", "Play tries it again, now it works")
+    -- Random: the other track of the pool, in the same fight
+    local e2 = mini_env({ theme = "random", rng = function() return 0.0 end }); local Q = e2.P
+    Q.pool = { "nero", "dante" }; e2.gone.nero_ = true
+    music.set_battle(Q, "pre"); run_until(e2, 1.0)
+    eq(Q.T and Q.T.id, "dante", "the next pick"); eq(Q.state, "pre", "still at the start"); check(music.can_play(Q), "can play")
+    -- every track broken: ends, no endless loop
+    local e3 = mini_env({ theme = "random" }); local W = e3.P
+    e3.gone["audio/"] = true
+    music.set_battle(W, "pre"); run_until(e3, 2.0)
+    check(W.T == nil and W.want == "off" and not music.can_play(W), "all broken: off"); check(W.stats.loads <= 6, "each file tried once: " .. W.stats.loads)
+    -- one stem of two missing: still plays
+    local e4 = mini_env(); e4.gone.nero_two = true
+    music.set_battle(e4.P, "pre"); run_until(e4, 1.0); eq(e4.P.T and e4.P.T.id, "nero", "a part missing: the rest plays")
+end)
+
+case("0.2.5: reasons for the menu: plugin, tracks, sound device, a theme that isn't installed", function()
+    local env = mini_env(); local P = env.P
+    eq(music.problem(P), nil, "all fine"); check(not music.theme_missing(P), "installed")
+    P.theme = "vergil"; check(music.theme_missing(P), "not installed")
+    P.theme = "nero"
+    local t = env.api.time; env.api.time = function() return nil end
+    check(music.problem(P):find("sound device", 1, true), "no device"); env.api.time = t
+    P.lib.list, P.lib.by_id = {}, {}; check(music.problem(P):find("no tracks found", 1, true), "no tracks")
+    P.avail, P.api = nil, false
+    local keep = dhw_audio; dhw_audio = nil
+    check(music.problem(P):find("not loaded", 1, true), "no plugin: " .. tostring(music.problem(P))); dhw_audio = keep
+end)
+
 -- a library whose manifests pass the scan but only those with a `switch` can be built (build_track needs one)
 local function build_env(good, opts)
     opts = opts or {}
@@ -527,11 +646,51 @@ case("library: titles, games and types from the real manifests", function()
     music.scan_all(env.P)
     eq(#env.P.lib.list, 21, "21 tracks"); check(env.P.lib.by_id.nero.type == "dynamic" and env.P.lib.by_id.vergil.type == "straight", "types inferred")
     eq(env.P.lib.by_id.nero.label, "Nero - Devil Trigger", "character theme label")
-    eq(env.P.lib.by_id.vergil.label, "Vergil - Bury the Light", "Vergil")
+    -- the Special Edition jukebox tracks: ids keep their old wrong names, the labels are the real ones
+    eq(env.P.lib.by_id.vergil.label, "Vergil Battle-1 (DMC3 SE)", "jukebox 13")
+    eq(env.P.lib.by_id.dmc3se_vergil_battle_1.label, "Beowulf Battle (DMC3)", "jukebox 14")
+    eq(env.P.lib.by_id.dmc3_beowulf_battle.label, "Let's Just See (DMC4 SE)", "jukebox 15")
+    eq(env.P.lib.by_id.dmc4se_lets_just_see.label, "Devils Never Cry HR/HM Ver. (DMC5 SE)", "jukebox 16")
     eq(env.P.lib.by_id.vm.label, "Vergil - Bury the Light (rank-driven)", "vm = Vergil's rank-driven Bury the Light")
     eq(env.P.lib.by_id.dmc1_public_enemy.label, "Public Enemy (DMC1)", "DMC1")
-    eq(env.P.lib.by_id.dmc3se_vergil_battle_1.label, "Vergil Battle-1 (DMC3 SE)", "SE tag")
     eq(env.P.lib.by_id.dmc4_the_time_has_come.label, "The Time Has Come (DMC4)", "DMC4")
+end)
+
+case("names: old and new manifests of a Special Edition jukebox track get the same, real name; others keep theirs", function()
+    local titles = { vergil = "Bury the Light", dmc3_battle_1 = "Battle-1" }
+    local env
+    local function load_json(rel)
+        local id = rel:match("music/([^/]+)/manifest.json")
+        if not titles[id] then return nil end
+        return { format = "dhw-music-1", title = titles[id], character = "Devil May Cry 5 SE / Vergil combat music", nodes = {}, states = {},
+            source = { event = id == "vergil" and "play_jukebox_13_battle" or "play_jukebox_07_battle" } }
+    end
+    for _, t in ipairs({ "Bury the Light", "Vergil Battle-1" }) do
+        titles.vergil = t
+        env = new_env({ load_json = load_json }); music.scan_all(env.P)
+        eq(env.P.lib.by_id.vergil.label, "Vergil Battle-1 (DMC3 SE)", "manifest says " .. t)
+        eq(env.P.lib.by_id.vergil.title, "Vergil Battle-1", "title too")
+        eq(env.P.lib.by_id.dmc3_battle_1.title, "Battle-1", "another jukebox track is untouched")
+    end
+end)
+
+case("names: settings saved with the wrong name move to the real Bury the Light once, later picks stick", function()
+    local settings = dofile("src/reframework/autorun/DevilHunterWilds/settings.lua")
+    local disk = { music_on = true, music_theme = "vergil", music_random_pool = { "nero", "vm", "vergil", "dmc3_battle_1" } }
+    local io_ = { load = function() return disk end, dump = function(_, t) disk = t end }
+    local S = settings.new(io_); settings.load(S)
+    eq(S.v.music_theme, "vm", "theme moved"); eq(S.v.music_on, true, "the rest is kept")
+    eq(table.concat(S.v.music_random_pool, ","), "nero,vm,dmc3_battle_1", "pool moved, no double")
+    S.v.music_theme = "vergil"; settings.save(S)      -- the player now picks Vergil Battle-1 on purpose
+    eq(disk.music_names, 2, "marker saved")
+    local S2 = settings.new(io_); settings.load(S2)
+    eq(S2.v.music_theme, "vergil", "a later pick is not moved again")
+    disk = { music_theme = "dante", music_random_pool = { "nero" } }
+    local S3 = settings.new(io_); settings.load(S3)
+    eq(S3.v.music_theme, "dante", "other themes stay"); eq(#S3.v.music_random_pool, 1, "other pools stay")
+    disk = nil
+    local S4 = settings.new(io_); settings.load(S4)
+    eq(table.concat(S4.v.music_random_pool, ","), "nero,dante,v,vm", "new install: the four character themes")
 end)
 
 case("Random: never the same twice with 2+ ticked, pool of one, empty pool = the four, unknown ids ignored, fixed theme wins", function()
@@ -549,7 +708,7 @@ case("Random: never the same twice with 2+ ticked, pool of one, empty pool = the
     P.pool = {}
     local four = {}
     for _ = 1, 80 do four[music.pick_track(P)] = true end
-    check(four.nero and four.dante and four.v and four.vergil and not four.vm, "empty pool = the four character themes")
+    check(four.nero and four.dante and four.v and four.vm and not four.vergil, "empty pool = the four character themes")
     P.pool = { "not_installed", "dmc3_battle_1", "dmc3_battle_1" }
     for _ = 1, 5 do eq(music.pick_track(P), "dmc3_battle_1", "uninstalled and duplicate ids ignored") end
     P.theme = "vm"; eq(music.pick_track(P), "vm", "fixed theme")
@@ -567,7 +726,7 @@ case("Random without the character themes (bgm_ingame not extracted): any instal
     music.scan_all(P)
     eq(P.lib.list[1].id, "silver_bullet", "Silver Bullet sorts first once the four and vm are missing")
     check(music.missing_four(P), "menu hint: the character themes are missing")
-    P.theme, P.pool = "random", { "nero", "dante", "v", "vergil" }   -- the default pool, none installed
+    P.theme, P.pool = "random", { "nero", "dante", "v", "vm" }   -- the default pool, none installed
     local seen, n = {}, 0
     for _ = 1, 200 do local id = music.pick_track(P); if not seen[id] then seen[id] = true; n = n + 1 end end
     check(n >= 10, "Random spreads over the installed tracks (" .. n .. " different)")
@@ -585,12 +744,12 @@ case("missing character themes: warning fires for any one missing and names them
     end })
     check(not music.missing_four(env.P), "no hint before the scan is done")
     music.scan_all(env.P)
-    check(music.missing_four(env.P), "two of five missing: the hint fires")
+    check(music.missing_four(env.P), "two of four missing: the hint fires")
     eq(music.missing_warning(env.P),
         "Not extracted: Devil Trigger, Subhuman. Verify DMC5's files in Steam (Bury the Light needs its latest update; a DMC5 music mod can also be in the way), then run the extractor again.",
         "the warning names the two")
     local one = new_env({ load_json = function(rel)
-        if rel:find("/vergil/") then return nil end
+        if rel:find("/vm/") then return nil end
         return { format = "dhw-music-1", title = "X", nodes = {}, states = {} }
     end })
     music.scan_all(one.P)

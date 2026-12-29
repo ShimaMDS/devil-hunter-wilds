@@ -718,6 +718,19 @@ case("a lever that throws disables only itself until the setting is cycled", fun
     t = frames(e, h, t, 0.1, false, 2.0, true, "flag")
     DE.update(e, h, false, false, t, 2.0, true, "flag"); check(not e.f_regen, "setting off clears it")
     t = frames(e, h, t + 0.1, 1.0, true, 2.0, true, "flag"); check(h.heals > 0, "works again")
+    -- 0.2.5: tried again at the next Devil Trigger; after three throws it stays off until the setting is cycled
+    h.throw.heal = true; e = DE.new(); t = 100
+    for i = 1, 3 do
+        t = frames(e, h, t + 0.1, 1.0, true, 2.0, true, "flag"); check(e.f_regen, "throw " .. i .. ": off")
+        t = frames(e, h, t, 0.1, false, 2.0, true, "flag")
+    end
+    h.throw.heal = nil
+    local heals = h.heals
+    t = frames(e, h, t + 0.1, 1.0, true, 2.0, true, "flag"); eq(h.heals, heals, "three throws: not tried again")
+    t = frames(e, h, t, 0.1, false, 2.0, true, "flag"); DE.update(e, h, false, false, t, 2.0, true, "flag")
+    h.throw.heal = true; t = frames(e, h, t + 0.1, 1.0, true, 2.0, true, "flag"); check(e.f_regen, "throws once more")
+    t = frames(e, h, t, 0.1, false, 2.0, true, "flag"); h.throw.heal = nil
+    t = frames(e, h, t + 0.1, 1.0, true, 2.0, true, "flag"); check(h.heals > heals and not e.f_regen, "one throw: works at the next Devil Trigger")
     -- armour lever throws: regen continues
     local h2, e2 = fake_hunter(50, 100), DE.new(); h2.throw.flag = true
     frames(e2, h2, 0, 1.0, true, 2.0, true, "flag"); check(e2.f_armour, "armour off"); check(h2.heals > 0, "regen still works")

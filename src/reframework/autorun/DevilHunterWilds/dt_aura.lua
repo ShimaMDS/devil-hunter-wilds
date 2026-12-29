@@ -72,7 +72,7 @@ function M.new()
         playing = false, hunter_addr = nil,
         colour = nil, path = nil, layers_ovr = nil, start_ovr = nil,   -- what the playing effects were started with
         check_next = 0.0,
-        failed = false, err = "",
+        failed = false, fails = 0, err = "",   -- (0.2.5) failed: until Devil Trigger ends; after MAX_FAILS: until the setting is cycled
         spawns = 0, stops = 0,         -- counters (tests, the menu)
         equip_hold = false,            -- detached for a gear rebuild: wait for isEquipBuildEnd before re-attaching
         equip_holds = 0,
@@ -82,8 +82,10 @@ function M.new()
     }
 end
 
+M.MAX_FAILS = 3
 local function fail(a, err)
     a.failed = true
+    a.fails = a.fails + 1
     a.err = tostring(err)
     if log and log.error then log.error("[DHW] Devil Trigger look disabled: " .. a.err) end
 end
@@ -224,8 +226,11 @@ end
 -- t: seconds. colour: one of M.COLOURS (settings `dt_colour`; anything else = M.DEFAULT_COLOUR). A new colour, or
 -- M.PATH / M.LAYERS / M.START changed live (the lab, the bridge), restarts the effects without replaying the burst.
 function M.update(a, hunter, feature, on, t, colour)
-    if not feature then a.failed = false end
-    if a.failed then return end
+    if not feature then a.failed, a.fails = false, 0 end
+    if a.failed then
+        if not on and a.fails < M.MAX_FAILS then a.failed, a.was_on, a.burst_due = false, false, false end   -- next time again
+        return
+    end
     if not (feature and on and hunter) then
         if a.playing then stop(a) end
         if not on then

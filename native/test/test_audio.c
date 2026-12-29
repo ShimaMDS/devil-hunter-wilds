@@ -128,6 +128,23 @@ static const char* k_capture_lua =
     "assert(type(dhw_audio.spectrum(out)) == 'number')\n"
     "print('  capture: forced failure -> ' .. st)\n"
     "dhw_audio.capture_stop(); assert(dhw_audio.capture_state() == 'off', 'stop clears failed')\n"
+    "-- 1.2.4: capture_begin never waits: a refusal shows up in the state, a start that hangs can be stopped at once\n"
+    "local function wait_while(state, s) local t0 = os.clock(); while dhw_audio.capture_state() == state and os.clock() - t0 < s do end end\n"
+    "assert(dhw_audio.capture_begin() == true, 'begin accepted'); wait_while('starting', 2)\n"
+    "assert(dhw_audio.capture_state():sub(1, 8) == 'failed: ', 'begin: the refusal is in the state: ' .. dhw_audio.capture_state())\n"
+    "force_fail(2)\n"
+    "local c0 = os.clock()\n"
+    "assert(dhw_audio.capture_begin() == true, 'begin again after a failure')\n"
+    "assert(dhw_audio.capture_state() == 'starting', 'starting: ' .. dhw_audio.capture_state())\n"
+    "assert(dhw_audio.capture_begin() == true, 'begin while starting is idempotent')\n"
+    "local c1 = os.clock(); assert(c1 - c0 < 0.2, ('begin blocked for %.3f s'):format(c1 - c0))\n"
+    "dhw_audio.capture_stop()\n"
+    "local c2 = os.clock(); assert(c2 - c1 < 0.5, ('stopping a hanging start took %.3f s'):format(c2 - c1))\n"
+    "assert(dhw_audio.capture_state() == 'off', 'off after stopping a hanging start')\n"
+    "print(('  capture: hanging start: begin %.0f ms, stop %.0f ms'):format((c1 - c0) * 1000, (c2 - c1) * 1000))\n"
+    "assert(dhw_audio.capture_begin() == true); wait_while('starting', 5)\n"
+    "assert(dhw_audio.capture_state():find('timed out', 1, true), 'a hanging start fails by itself: ' .. dhw_audio.capture_state())\n"
+    "dhw_audio.capture_stop()\n"
     "force_fail(0)\n"
     "-- the real thing: this process's loopback. May succeed or fail on a given machine; both must be graceful.\n"
     "local r1, e2 = dhw_audio.capture_start()\n"
@@ -143,7 +160,7 @@ static const char* k_capture_lua =
     "  assert(st2:sub(1, 8) == 'failed: ' and type(e2) == 'string', st2)\n"
     "  print('  capture: real activation failed gracefully: ' .. e2)\n"
     "end\n"
-    "assert(dhw_audio.version():find('1.2.3', 1, true), 'version 1.2.3: ' .. dhw_audio.version())\n";
+    "assert(dhw_audio.version():find('1.2.4', 1, true), 'version 1.2.4: ' .. dhw_audio.version())\n";
 
 static int l_feed_silence(lua_State* L) {
     static float z[4800 * 2];

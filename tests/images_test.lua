@@ -444,4 +444,21 @@ case("the real modules' sets with the real index: every non-optional path exists
     check(created < slots - 400, "the duplicates are loaded once")
 end)
 
+case("0.2.5: bar images missing: the bars are not ready (Wilds' own stay), and the total is known for the menu", function()
+    local HB = require("DevilHunterWilds.hud_bars")
+    local function load(pat)
+        IM.reset(); missing_pat = pat
+        HB.init(); IM.want("bars", true)
+        for i = 1, 2000 do step(500 + i) end
+        missing_pat = nil
+    end
+    load("bars/")
+    check(IM.ready("bars"), "the set is finished"); check(HB.broken() and not HB.ready(), "every image missing: broken, not ready")
+    local n, first = IM.missing_total()
+    check(n > 400 and first:find("bars", 1, true), "counted: " .. n .. ", first " .. tostring(first))
+    load("cell_empty"); check(HB.broken() and not HB.ready(), "one missing: not ready either")
+    load(nil); check(HB.ready() and not HB.broken(), "all there: ready"); eq((IM.missing_total()), 0, "none missing")
+    IM.want("bars", false)
+end)
+
 print(("images_test: %d cases ok"):format(cases))

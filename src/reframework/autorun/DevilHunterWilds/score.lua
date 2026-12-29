@@ -192,6 +192,13 @@ M.GUARD_ACTIONS = { "%.cGuard$", "%.cGuardWalk$", "%.cGuardReaction_", "%.cSuper
     "%.cFinishStingerChargeSP", "%.cFinishCounterToGuardPoint_" }
 M.GUARD_REACTION = "%.cGuardReaction_"
 M.DAMAGE_REACTION = "%.cDamage"
+-- 0.2.5: roars and tremors are cDamage* classes too, but no hit: one right after a blocked hit cost two ranks
+M.NOT_A_HIT = { "%.cDamageEar", "%.cDamageQuake" }
+function M.is_damage_reaction(name)
+    if type(name) ~= "string" or not name:find(M.DAMAGE_REACTION) then return false end
+    for i = 1, #M.NOT_A_HIT do if name:find(M.NOT_A_HIT[i]) then return false end end
+    return true
+end
 M.BLOCK_HOLD_S = 0.3
 function M.is_guarding(name)
     if type(name) ~= "string" then return false end

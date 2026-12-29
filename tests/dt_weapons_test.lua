@@ -134,6 +134,14 @@ do
     frame(s3, h, wh, 0, true, nil, settings_v({ dt_wp_gs = false }))
     frame(s3, h, wh, 0, true)
     check(wh.writes == 3, "...until its switch is cycled")
+    -- 0.2.5: or until the next Devil Trigger, unless it threw MAX_FAILS times
+    local s4 = DW.new()
+    for i = 1, DW.MAX_FAILS do
+        frame(s4, h, bad, 0, true); check(s4.failed[0], "throw " .. i)
+        frame(s4, h, bad, 0, false)
+        check((s4.failed[0] ~= nil) == (i == DW.MAX_FAILS), "Devil Trigger over: another chance until the last throw")
+    end
+    frame(s4, h, wh, 0, true, nil, settings_v({ dt_wp_gs = false })); check(not s4.failed[0] and not s4.fails[0], "its switch clears the count")
 end
 
 -- ---------------------------------------------------------------- skill events: once per increment

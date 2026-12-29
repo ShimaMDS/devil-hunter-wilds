@@ -118,6 +118,10 @@ function M.configure(a, name, volume, drop_lines)
     a.tried, a.name, a.retry_t = name, name, nil
     unload_all(a)
     if name == "off" then return end
+    if type(a.load) ~= "function" then   -- (0.2.5) this read "attempt to call a nil value" in the menu
+        a.err = "no announcer: DevilHunterWildsAudio.dll isn't loaded. Close the game and copy it to reframework\\plugins again."
+        return
+    end
     if not a.data and not M.load_manifest(a) then return end
     local set = a.data[name]
     if type(set) ~= "table" then a.err = "unknown announcer " .. tostring(name); return end

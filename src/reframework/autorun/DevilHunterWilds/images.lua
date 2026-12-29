@@ -193,6 +193,17 @@ function M.counts(name)
     return S.loaded, S.missing, S.empty
 end
 
+-- (0.2.5) every set together: how many images are missing, and the first one's path (for the menu)
+function M.missing_total()
+    local n, first = 0, nil
+    for i = 1, #order do
+        local S = order[i]
+        n = n + S.missing
+        first = first or S.first_missing
+    end
+    return n, first
+end
+
 -- Loads image i of set S. Returns true when it cost a d2d.Image.new call.
 local function load_one(S, i, new)
     local path = S.paths[i]

@@ -3,7 +3,7 @@
 -- the engine access in game.lua, hit -> move classification in score.lua. Per frame: one action read, one Turbo read,
 -- the core tick. No allocation in on_frame or the draw callback (events are small pooled tables from the core).
 
-local VERSION = "0.2.4"
+local VERSION = "0.2.5"
 
 local function elog(msg) if log and log.error then log.error("[DHW] " .. msg) end end
 local function ilog(msg) if log and log.info then log.info("[DHW] " .. msg) end end
@@ -230,7 +230,7 @@ local function on_action(id, name)
     if type(name) == "string" then
         if name:find(score.COUNTER_SUCCESS) then counter_ok_t = game.t end
         if name:find(score.GUARD_REACTION) then guard_react_t = game.t end
-        if name:find(score.DAMAGE_REACTION) then damage_react_t = game.t end
+        if score.is_damage_reaction(name) then damage_react_t = game.t end
     end
     if not S.v.enabled or not R.core then return end
     score.action_changed(sc, id, name, game.t)
@@ -316,10 +316,23 @@ end
 -- Setting hud_fx_audio: DevilHunterWildsAudio.dll (1.1.0+) captures this process's own audio (loopback) and analyses it
 -- into 16 bands. While it runs, each frame fills a reused 16-entry table and puts it on the view as `spectrum` (0..1 per
 -- band) and `audio_level` (0..1); otherwise both are nil and the HUD falls back to its hit-driven energy.
--- Start is idempotent; a failed start is retried with a growing delay (10 s, 20 s ... 120 s) and the error logged once.
+-- Start is idempotent; a failed start is retried with a growing delay (10 s, 20 s ...) and the error logged once.
+-- 0.2.5: plugin 1.2.4's capture_begin starts it in the background (capture_start blocks the game for up to 5 s when Windows
+-- doesn't answer); after CAP_TRIES failures, or one slow capture_start of an older plugin, it stays off until the setting
+-- is cycled. Before, it was tried every 2 minutes for ever.
+local CAP_TRIES, CAP_SLOW_S = 5, 1.0
 local spectrum = {}
 for i = 1, 16 do spectrum[i] = 0.0 end
-local cap = { started = false, next_try = 0.0, delay = 10.0, logged = "" }
+local cap = { started = false, next_try = 0.0, delay = 10.0, logged = "", fails = 0, waiting = false }
+R.cap = cap
+local function cap_failed(t, msg, slow)
+    cap.started, cap.waiting = false, false
+    cap.fails = slow and CAP_TRIES or cap.fails + 1
+    if msg ~= cap.logged then cap.logged = msg; elog("audio-reactive HUD: capture failed: " .. msg) end
+    if cap.fails >= CAP_TRIES then ilog("audio-reactive HUD: capture given up (the rings follow your hits instead)") end
+    cap.next_try = t + cap.delay
+    cap.delay = math.min(120.0, cap.delay * 2.0)
+end
 
 local function audio_fx(t, active)
     local da = dhw_audio
@@ -332,22 +345,33 @@ local function audio_fx(t, active)
             cap.started = false
             pcall(da.capture_stop)
         end
+        cap.waiting, cap.fails, cap.next_try, cap.delay = false, 0, 0.0, 10.0
         if cur_view then cur_view.spectrum, cur_view.audio_level = nil, nil end
         return
     end
-    if da.capture_state() ~= "running" then
-        if t >= cap.next_try then
+    local st = da.capture_state()
+    if st == "running" then
+        if cap.waiting then
+            cap.waiting, cap.delay, cap.fails, cap.next_try = false, 10.0, 0, t + 10.0   -- one that dies again waits 10 s
+            ilog("audio-reactive HUD: loopback capture running")
+        end
+    elseif st == "starting" then
+        -- nothing to do yet
+    elseif cap.waiting then
+        cap_failed(t, (tostring(st):gsub("^failed: ", "")))
+    elseif cap.fails < CAP_TRIES and t >= cap.next_try then
+        if type(da.capture_begin) == "function" then
+            local ok, a, b = pcall(da.capture_begin)
+            if ok and a == true then cap.started, cap.waiting = true, true
+            else cap_failed(t, tostring(ok and b or a)) end
+        else
+            local c0 = os.clock()
             local ok, a, b = pcall(da.capture_start)
             if ok and a == true then
-                cap.started, cap.delay = true, 10.0
+                cap.started, cap.delay, cap.fails = true, 10.0, 0
                 ilog("audio-reactive HUD: loopback capture running")
             else
-                cap.started = false
-                local msg = tostring(ok and b or a)
-                if msg ~= cap.logged then cap.logged = msg; elog("audio-reactive HUD: capture failed: " .. msg) end
-                cap.next_try = t + cap.delay
-                cap.delay = cap.delay * 2.0
-                if cap.delay > 120.0 then cap.delay = 120.0 end
+                cap_failed(t, tostring(ok and b or a), os.clock() - c0 >= CAP_SLOW_S)
             end
         end
     end
@@ -1155,6 +1179,47 @@ end)
 
 -- ------------------------------------------------------------------ HUD (d2d)
 
+-- 0.2.5: without the d2d plugin nothing of ours is drawn, and nothing said so (a Nexus comment, 2026-12-28: "the UI is still
+-- the old one", while Devil Trigger and the music worked). Now the log and the top of the menu do.
+R.d2d_calls = 0
+local D2D_STUCK_S = 5.0
+local dw = { seen = -1, seen_t = 0.0, last_t = -1000.0, stuck = false, logged = false }
+R.d2d_watch = dw
+if not d2d then
+    elog("the REFramework d2d plugin (reframework-d2d) isn't loaded: no style rank, bars or Devil Trigger gauge can be drawn")
+end
+re.on_frame(function()
+    if not d2d or not hud then return end
+    local t = game.now()
+    -- a load can stop the frames for a while: that time doesn't count
+    if R.d2d_calls ~= dw.seen or t - dw.last_t > 1.0 then dw.seen, dw.seen_t = R.d2d_calls, t end
+    dw.last_t = t
+    dw.stuck = t - dw.seen_t >= D2D_STUCK_S
+    if dw.stuck and not dw.logged then
+        dw.logged = true
+        elog("the d2d plugin is loaded but hasn't drawn for " .. D2D_STUCK_S .. " s: nothing of the HUD shows")
+    end
+end)
+local function hud_notice()
+    if not d2d then
+        return "the HUD can't be shown, because REFramework's d2d plugin isn't loaded.\n"
+            .. "It is a separate download (reframework-d2d, linked on the mod's page). These two files must exist:\n"
+            .. "reframework\\plugins\\reframework-d2d.dll and reframework\\autorun\\reframework-d2d.lua. Then restart the game."
+    end
+    if not hud then return "the HUD did not load (see the REFramework log). Install the mod's files again." end
+    if dw.stuck then
+        return "the HUD isn't being drawn, although the d2d plugin is loaded.\nRestart the game; if that doesn't help, install reframework-d2d again."
+    end
+    if IM and IM.missing_total then
+        local n, first = IM.missing_total()
+        if n > 0 then
+            return ("%d HUD image(s) are missing (first: reframework\\images\\%s).\nCopy the mod's reframework\\images folder again, then Reset scripts."):format(n, tostring(first))
+                .. ((HB and HB.broken and HB.broken()) and "\nUntil then Wilds' own health bars stay." or "")
+        end
+    end
+    return hud.problem and hud.problem() or nil
+end
+
 if d2d and hud then
     d2d.register(function()
         -- the init callback runs at start and again after a d2d device reset: the old images belong to the old device
@@ -1186,6 +1251,7 @@ if d2d and hud then
             end
         end
     end, function()
+        R.d2d_calls = R.d2d_calls + 1
         -- 0.2.2: the only place images are created (and freed): d2d's draw thread, never re.on_frame (d2d isn't thread-safe)
         if IM then
             local ok, err = pcall(IM.step, game.now())
@@ -1213,7 +1279,7 @@ if d2d and hud then
                     if ok then R.bars_drawn = R.bars_drawn + 1
                     else game.warn_once("bars_draw", "bars draw failed: " .. tostring(err)) end
                 end
-            else
+            elseif not (HB.broken and HB.broken()) then
                 R.bars_drawn = R.bars_drawn + 1      -- nothing to draw is still a working draw path
             end
         end
@@ -1226,7 +1292,7 @@ if d2d and hud then
                 local ok, err = pcall(HB.draw_party, pst, pin, PARTY_ROWS, S.v)
                 if ok then R.party_drawn = R.party_drawn + 1
                 else game.warn_once("party_draw", "party bars draw failed: " .. tostring(err)) end
-            else
+            elseif not (HB.broken and HB.broken()) then
                 R.party_drawn = R.party_drawn + 1    -- nothing to draw is still a working draw path
             end
         end
@@ -1247,6 +1313,7 @@ end
 local L = { rank = 0, fill = 0.0, skill = 0.0, mp = 0.0, conc = 0.0 }
 local ui = {
     live = L,
+    notice = hud_notice,
     bars_status = function()
         if not BM or not BG or not HB then return "Bars: not loaded (see the REFramework log)." end
         local loaded, missing = HB.counts()
@@ -1290,6 +1357,17 @@ if DT and DI then
             if not R.s then return "Devil Trigger: no rules core loaded." end
             return DT.status_text(dts, R.s) .. (dt_last ~= "-" and ("  Last event: " .. dt_last .. ".") or "")
         end,
+        -- (0.2.5) parts switched off by an error (dt_effects, dt_aura, dt_weapons), or nil
+        problem = function()
+            local n = {}
+            if dfx and dfx.f_regen then n[#n + 1] = "health" end
+            if dfx and (dfx.f_armour or dfx.f_act) then n[#n + 1] = "armour" end
+            if daura and daura.failed then n[#n + 1] = "look" end
+            if dwp and next(dwp.failed) ~= nil then n[#n + 1] = "weapon effect" end
+            if #n == 0 then return nil end
+            return "Switched off by an error (see the REFramework log): " .. table.concat(n, ", ") .. ".\n"
+                .. "Tried again at the next Devil Trigger; after three errors, untick and tick its setting."
+        end,
         press = function() if R.s and S.v.dt_on then DT.press(dts, R.s) end end,
         fill = function() if R.s then R.s.mp = 100.0 end end,
         empty = function() if R.s then R.s.mp = 0.0 end end,
@@ -1316,6 +1394,12 @@ if MP then
         own = function() return MP.own end,
         own_refresh = function() if MP.scan.done then music.scan_own(MP) end end,
         list = function() return MP.lib.list end,
+        problem = function()
+            local why = music.problem(MP)
+            if why then return why end
+            if game.bgm and not game.bgm.hooked then return "Wilds' battle signal wasn't found (a game update?). See the REFramework log." end
+        end,
+        theme_missing = function() return music.theme_missing(MP) end,
         status = function() return music.status(MP) end,
         warn = function()
             if audio_old then

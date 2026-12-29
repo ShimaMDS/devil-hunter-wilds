@@ -24,8 +24,9 @@ M.DEFAULTS = {
     music_volume = 70,
     music_own_volume = 100,        -- the player's own songs (reframework\my_music), on top of music_volume
     music_riser = true,            -- the build-up layer that rises with the gauge toward S
-    music_theme = "random",        -- "random" | a track id (nero, dante, v, vergil, vm, dmc3_battle_1 ...)
-    music_random_pool = { "nero", "dante", "v", "vergil" },   -- what Random picks from (empty = these four)
+    music_theme = "random",        -- "random" | a track id (nero, dante, v, vm, dmc3_battle_1 ...)
+    music_random_pool = { "nero", "dante", "v", "vm" },   -- what Random picks from (empty = these four)
+    music_names = 2,               -- 2 = saved since the Special Edition tracks have their real names (M.migrate_names)
     music_phase_follow = "monster", -- Silver Bullet's sections follow "monster" (enrage / low HP) or "rank" (S / SS)
     -- B3: DMC5's health cells and stamina bar (hides Wilds' own two bars; the buff icons stay)
     bars_on = true, bars_x = 4.0, bars_y = 5.0, bars_scale = 0.7,
@@ -170,10 +171,24 @@ function M.new(io)
     return S
 end
 
+-- Until 0.2.4 the track `vergil` was called "Bury the Light", but it is Vergil Battle-1 (music.EVENT_NAME). Settings from
+-- then get the real Bury the Light (`vm`) instead, once: `music_names` is saved with them, so picking Vergil Battle-1
+-- afterwards sticks.
+function M.migrate_names(t)
+    if type(t) ~= "table" or t.music_names == 2 then return t end
+    if t.music_theme == "vergil" then t.music_theme = "vm" end
+    local pool = t.music_random_pool
+    if type(pool) == "table" then
+        for i = 1, #pool do if pool[i] == "vergil" then pool[i] = "vm" end end   -- sanitize drops a double
+    end
+    t.music_names = 2
+    return t
+end
+
 function M.load(S)
     if not S.io_load then return end
     local ok, t = pcall(S.io_load, M.PATH)
-    S.v = M.sanitize(ok and t or nil)
+    S.v = M.sanitize(ok and M.migrate_names(t) or nil)
 end
 
 function M.touch(S)
@@ -246,7 +261,7 @@ end
 -- start = fn, stop = fn, stop_now = fn, playing = fn() -> bool }
 function M.draw_music(S, mu)
     row_check(S, "music_on", "Play DMC5 battle music",
-        "Plays DMC5's battle themes during hunts, following your style rank as in DMC5. Needs DevilHunterWildsAudio.dll 1.2.1 and the tracks extracted with the DHW Music Extractor, or your own songs in reframework\\my_music. While it's on, Wilds' own battle music is muted (its kill and quest-clear jingles still play); turning it off mid-fight gives Wilds' music back.")
+        "Plays DMC5's battle themes during hunts, following your style rank as in DMC5. Needs this release's DevilHunterWildsAudio.dll and the tracks extracted with the DHW Music Extractor, or your own songs in reframework\\my_music. While it's on, Wilds' own battle music is muted (its kill and quest-clear jingles still play); turning it off mid-fight gives Wilds' music back.")
     local c, v = imgui.slider_int("Music volume", S.v.music_volume, 0, 200)
     if c then S.v.music_volume = v; M.touch(S) end
     tip("Loudness of the battle music: 100 = as extracted, up to 200 = twice as loud.")
@@ -268,6 +283,15 @@ function M.draw_music(S, mu)
         M.touch(S)
     end
     tip("Which track plays. Random picks one from the ticked list at each fight and keeps it until the fight ends.")
+    -- (0.2.5) a theme could be chosen here while nothing would play, without a word (a Nexus comment, 2026-12-28)
+    local why
+    if not S.v.enabled then why = "the mod is turned off (Enable, at the top)."
+    elseif not S.v.music_on then why = "tick \"Play DMC5 battle music\" above."
+    else why = mu.problem and mu.problem() end
+    if why then imgui.text("No DMC5 music will play: " .. why) end
+    if mu.theme_missing and mu.theme_missing() then
+        imgui.text("The theme you chose isn't installed, so a random one plays instead.")
+    end
     local n_dmc5 = 0
     for i = 1, #list do if not list[i].own then n_dmc5 = n_dmc5 + 1 end end
     -- not for a player who only uses own songs
@@ -596,6 +620,8 @@ local DT_WP_ROWS = {
 function M.draw_dt(S, dt)
     row_check(S, "dt_on", "Devil Trigger",
         "Spend your MP gauge for a short Devil Trigger: a little faster, a trickle of health, no small flinches and no roars.")
+    local broken = dt and dt.problem and dt.problem()
+    if broken then imgui.text(broken) end
     if dt then
         -- 2026-12-16 F2 clean-up: both buttons first, then the block switch; a clear line when neither is set
         if (S.v.dt_pad_combo or 0) == 0 and (S.v.dt_key or 0) == 0 then
@@ -676,7 +702,14 @@ function M.draw_dt(S, dt)
 end
 
 -- ui: { live = table of live values (see DevilHunterWilds.lua), reload_tuning = fn, reset = fn, music, dt, ... }
+-- (0.2.5) what keeps the HUD from showing (the d2d plugin or images missing), at the top of both menus
+local function draw_notice(ui)
+    local n = ui and ui.notice and ui.notice()
+    if n then imgui.text("WARNING: " .. n) end
+end
+
 function M.draw_body(S, ui)
+    draw_notice(ui)
     row_check(S, "enabled", "Enable",
         "Turns the whole mod off: no scoring, no HUD, no sounds, no Turbo, no Devil Trigger.")
     if S.v.dt_debug_always and rawget(_G, "DHW_DEV") then imgui.text("Debug: Devil Trigger is held on (Devil Trigger > Test and debug).") end
@@ -815,6 +848,7 @@ end
 -- REFramework's menu (Insert): a short entry that opens the window, plus every setting in one collapsed node as a fallback
 function M.draw_menu(S, ui)
     if not imgui.tree_node("Devil Hunter - Wilds") then return end
+    draw_notice(ui)
     local m = ui and ui.menu
     if imgui.button(S.win_open and "Close the Devil Hunter window" or "Open the Devil Hunter window") then S.win_open = not S.win_open end
     if m then

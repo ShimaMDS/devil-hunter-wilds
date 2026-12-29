@@ -34,6 +34,8 @@ local cfg = { x = 90, y = 34, scale = 1.0, k = 56, cam_d = 4400, sway = "squash"
 local tview = { rank = 0, fill = 0, caution = nil, visible = true }                                       -- HUD test view (reused)
 
 local disabled, errors = false, 0
+local off_t, logged = nil, false   -- (0.2.5) when the drawing was switched off (math.huge = for good: no d2d, no init)
+M.RETRY_S = 30.0
 local clock_fn = nil
 
 local function log_error(msg)
@@ -72,10 +74,10 @@ local function get(s, name)
 end
 
 function M.init()
-    if disabled then return end
+    if disabled and off_t == math.huge then return end
     local ok, loaded, missing = pcall(theme.init)
     if not ok then
-        disabled = true
+        disabled, off_t = true, math.huge
         log_error("HUD image load failed, HUD disabled: " .. tostring(loaded))
     elseif missing and missing > 0 then
         log_error("HUD: " .. missing .. " image(s) missing under reframework\\images\\DevilHunterWilds\\dmc5 (loaded " .. loaded .. ")")
@@ -111,24 +113,39 @@ local function draw(view, events, settings)
     theme.draw(view, t, cfg, events)
 end
 
--- Guarded draw: a failing HUD disables itself after 3 errors and logs once, it never breaks the frame.
+-- Guarded draw: a failing HUD never breaks the frame. 0.2.5: three errors in a row switch it off for RETRY_S (before,
+-- three in a whole session switched it off for good); logged once per session.
 function M.draw(view, events, settings)
-    if disabled then return end
+    if disabled then
+        if off_t == math.huge then return end
+        local t = now()
+        if t >= off_t and t - off_t < M.RETRY_S then return end
+        disabled, errors = false, 2        -- one more error switches it off again
+    end
     local ok, err = pcall(draw, view, events, settings)
-    if not ok then
-        errors = errors + 1
-        if errors >= 3 then
-            disabled = true
-            log_error("HUD draw failed 3 times, HUD disabled: " .. tostring(err))
+    if ok then errors = 0; return end
+    errors = errors + 1
+    if errors >= 3 then
+        disabled, off_t = true, now()
+        if not logged then
+            logged = true
+            log_error("HUD draw failed 3 times in a row, tried again every " .. M.RETRY_S .. " s: " .. tostring(err))
         end
     end
+end
+
+-- (0.2.5) for the menu: why the style rank isn't drawn, or nil
+function M.problem()
+    if not disabled then return nil end
+    if off_t == math.huge then return "The style rank could not start (see the REFramework log)." end
+    return "The style rank stopped after an error and is tried again every 30 seconds (see the REFramework log)."
 end
 
 -- Registers with the d2d plugin. provider() returns view, events, settings (called every draw, no allocation needed).
 function M.register(provider)
     if not (d2d and d2d.register) then
         log_error("d2d plugin not available, HUD disabled")
-        disabled = true
+        disabled, off_t = true, math.huge
         return false
     end
     d2d.register(M.init, function()
@@ -139,6 +156,6 @@ function M.register(provider)
     return true
 end
 
-function M.reenable() disabled, errors = false, 0 end
+function M.reenable() disabled, errors, off_t, logged = false, 0, nil, false end
 M.theme = theme
 return M

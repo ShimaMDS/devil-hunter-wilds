@@ -37,13 +37,16 @@ function M.new()
         flag_set = false, flag_addr = nil,   -- we set flag 18 on this hunter object (cleared once at the end)
         activations = 0, heals = 0, super_calls = 0, roars = 0,   -- counters (tests, the menu)
         roar_guard = false, hunter_addr = nil,   -- read by the roar hook: negate roars now, for this hunter object
-        f_regen = false, f_armour = false, f_act = false,   -- a lever that threw: off until the setting is cycled
+        f_regen = false, f_armour = false, f_act = false,   -- a lever that threw: off for the rest of this Devil Trigger
+        fails = { regen = 0, armour = 0, act = 0 },         -- (0.2.5) after MAX_FAILS throws: until the setting is cycled
         err = "",
     }
 end
 
+M.MAX_FAILS = 3
 local function fail(e, lever, err)
     e["f_" .. lever] = true     -- only after a throw: this concatenation is not a per-frame cost
+    e.fails[lever] = e.fails[lever] + 1
     e.err = lever .. ": " .. tostring(err)
     if log and log.error then log.error("[DHW] Devil Trigger " .. lever .. " lever disabled: " .. tostring(err)) end
 end
@@ -123,7 +126,11 @@ end
 -- wanted this frame. t: seconds (game.now). regen: HP per second. armour: the armour switch (setting x profile).
 -- route: M.ARMOUR_ROUTE (a parameter so tests can pick).
 function M.update(e, hunter, feature, on, t, regen, armour, route)
-    if not feature then e.f_regen, e.f_armour, e.f_act = false, false, false end
+    if not feature then
+        e.f_regen, e.f_armour, e.f_act = false, false, false
+        local n = e.fails
+        n.regen, n.armour, n.act = 0, 0, 0
+    end
     e.roar_guard = false
     if not on then
         if e.active or e.flag_set then
@@ -137,6 +144,10 @@ function M.update(e, hunter, feature, on, t, regen, armour, route)
     end
     if not e.active then       -- the first frame of this Devil Trigger
         e.active = true
+        local n = e.fails          -- (0.2.5) one error no longer costs the effect for the whole session
+        if n.regen < M.MAX_FAILS then e.f_regen = false end
+        if n.armour < M.MAX_FAILS then e.f_armour = false end
+        if n.act < M.MAX_FAILS then e.f_act = false end
         e.regen_next = t + M.HEAL_EVERY
         e.super_next = t
         if armour and not e.f_act then

@@ -11,7 +11,7 @@ extern "C" {
 }
 #endif
 
-#define DHW_AUDIO_VERSION "1.2.3"
+#define DHW_AUDIO_VERSION "1.2.4"
 
 /* log levels for the logger callback */
 #define DHW_LOG_INFO 0
